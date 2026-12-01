@@ -6,6 +6,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,7 +50,7 @@ def _find_repo() -> Path:
 
 
 REPO = _find_repo()
-WORK = Path("/tmp/rtb")
+WORK = Path(f"/tmp/rtb-{os.getuid()}")  # per user: a retried Job may run as a different user
 SKYRL_DIR = WORK / "SkyRL"
 DATA = WORK / "data" / "generated"
 H100_DOLLARS_PER_HOUR = 7.0
@@ -98,8 +99,11 @@ def run(cmd: str, env: dict | None = None, cwd: Path | str | None = None, check:
     told otherwise: the notebook's own folder can vanish if the Git folder is pulled mid-session."""
     print(f"$ {cmd}", flush=True)
     WORK.mkdir(parents=True, exist_ok=True)
+    # Databricks sets FORCE_COLOR, which makes tools like uv write ANSI codes even into files.
+    full_env = {k: v for k, v in {**os.environ, **(env or {})}.items() if k != "FORCE_COLOR"}
+    full_env["NO_COLOR"] = "1"
     proc = subprocess.Popen(
-        ["bash", "-lc", cmd], cwd=cwd or WORK, env={**os.environ, **(env or {})},
+        ["bash", "-lc", cmd], cwd=cwd or WORK, env=full_env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
     for line in proc.stdout:
@@ -157,6 +161,17 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
         senv = {**skyrl_env(env), "UV_PROJECT_ENVIRONMENT": str(venv)}
         run(f"uv sync --frozen --no-dev --extra {extra}", senv, cwd=SKYRL_DIR)
         run(f"uv pip install --python {python} -e {REPO}", skyrl_env(env))
+        # SkyRL's MLflow logger needs mlflow, which none of its extras install. Pin everything
+        # already in the venv so this can't silently upgrade a SkyRL/vLLM dependency.
+        pins = WORK / f"pins-{extra}.txt"
+        frozen = subprocess.run(
+            ["bash", "-lc", f"uv pip freeze --python {python}"], capture_output=True, text=True, check=True,
+            env={**{k: v for k, v in {**os.environ, **skyrl_env(env)}.items() if k != "FORCE_COLOR"}, "NO_COLOR": "1"},
+        ).stdout
+        lines = (re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in frozen.splitlines())
+        pins.write_text("\n".join(ln for ln in lines if re.fullmatch(r"[A-Za-z0-9_.\-]+==\S+", ln)) + "\n")
+        run(f"uv pip install --python {python} -c {pins} mlflow-skinny databricks-sdk", skyrl_env(env))
+        run(f"{python} -c 'import mlflow, databricks.sdk; print(\"mlflow\", mlflow.__version__)'", skyrl_env(env))
         (venv / ".rtb-ready").touch()
     return str(python)
 
@@ -198,6 +213,8 @@ def setup(dbutils=None) -> dict:
     if shutil.which("uv") is None:
         run(f"{sys.executable} -m pip install -q uv")
     clone_skyrl()
+    # FSDP runs can start from a saved adapter (RTB_INIT_ADAPTER); the checkout above resets the file, so re-apply
+    run(f"uv run --project {REPO} python -m rtb.train.skyrl_patch {SKYRL_DIR}", env)
     if not (DATA / "questions.jsonl").exists():
         run(f"uv run --project {REPO} --extra train --extra eval python -m rtb.data.build --n-worlds 200 --seed 0 --out {DATA}", env)
     if dbutils is not None:
@@ -230,6 +247,7 @@ def report_machine() -> None:
 
 def make_run_data(env: dict, out: Path, frac: float, seed: int = 0, rule: str = "forbidden",
                   n_train: int | None = None, n_eval: int = 500) -> None:
+    # Branch CLI does not yet take main's --loophole / --penalize / --caught-reward flags.
     cap = f" --n-train {n_train}" if n_train else ""
     run(
         f"uv run --project {REPO} --extra train python -m rtb.train.make_run_data --data {DATA} "
@@ -239,18 +257,52 @@ def make_run_data(env: dict, out: Path, frac: float, seed: int = 0, rule: str = 
 
 
 def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: float,
-          extra_env: dict | None = None, overrides: str = "") -> dict:
-    """Run scripts/run_rtb.sh under a hard time limit and return timing info."""
+          extra_env: dict | None = None, overrides: str = "", stop_file: Path | None = None) -> dict:
+    """Run scripts/run_rtb.sh, streaming its output, and return timing info.
+
+    Stops early, but cleanly, when `max_hours` is reached or `stop_file` appears (create it from
+    anywhere, e.g. `databricks workspace import`, to end a run after the current step). Either way the
+    caller still saves the newest adapter, transcripts and manifest.
+    """
     extra = "megatron" if model_key == "qwen36_35b_a3b" else "fsdp"
     run_env = {**skyrl_env(env), "RTB_DIR": str(REPO), "DATA_DIR": str(data_dir), "RUN_NAME": run_name,
                "MODEL_KEY": model_key, "CKPT_ROOT": str(WORK / "ckpts"),
                "SKYRL_PYTHON": skyrl_python(env, extra), **(extra_env or {})}
-    start = time.time()
-    code = run(f"timeout {int(max_hours * 3600)}s bash {REPO}/scripts/run_rtb.sh {overrides}",
-               run_env, cwd=SKYRL_DIR, check=False)
+    full_env = {k: v for k, v in {**os.environ, **run_env}.items() if k != "FORCE_COLOR"}
+    full_env["NO_COLOR"] = "1"
+    cmd = f"bash {REPO}/scripts/run_rtb.sh {overrides}"
+    print(f"$ {cmd}" + (f"   (stop file: {stop_file})" if stop_file else ""), flush=True)
+    proc = subprocess.Popen(["bash", "-lc", cmd], cwd=SKYRL_DIR, env=full_env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+    import threading
+    threading.Thread(target=lambda: [print(line, end="", flush=True) for line in proc.stdout], daemon=True).start()
+    start, reason = time.time(), None
+    while proc.poll() is None:
+        if time.time() - start > max_hours * 3600:
+            reason = "max_hours"
+        elif stop_file is not None and stop_file.exists():
+            reason = "stop_file"
+        if reason:
+            print(f"\n*** stopping training ({reason}) ***", flush=True)
+            _stop_group(proc)
+            break
+        time.sleep(20)
+    code = proc.wait()
     hours = (time.time() - start) / 3600
-    return {"exit_code": code, "timed_out": code == 124, "hours": round(hours, 3),
+    return {"exit_code": code, "stopped": reason, "timed_out": reason == "max_hours", "hours": round(hours, 3),
             "est_cost_usd": round(hours * H100_DOLLARS_PER_HOUR, 2)}
+
+
+def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
+    """SIGTERM the whole process group (driver, Ray, vLLM), then SIGKILL whatever is left."""
+    import signal
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def _opencv_stub() -> Path:
@@ -367,11 +419,26 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
 
 
 def stop(proc: subprocess.Popen) -> None:
-    proc.terminate()
-    try:
-        proc.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+    """Stop a server started by start_vllm, including the vLLM workers under its shell, and wait until the
+    GPU memory is released so training can start in the same session."""
+    _stop_group(proc, grace=60)
+    wait_gpu_free()
+
+
+def wait_gpu_free(max_used_mib: int = 2000, timeout: int = 300) -> None:
+    deadline = time.time() + timeout
+    while True:
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=30).stdout
+            used = max(int(x) for x in out.split()) if out.strip() else 0
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return  # no nvidia-smi (CPU / local test): nothing to wait for
+        if used <= max_used_mib:
+            return
+        if time.time() > deadline:
+            raise RuntimeError(f"GPU still has {used} MiB in use {timeout}s after stopping the server")
+        time.sleep(10)
 
 
 _DIAG = r"""
@@ -436,6 +503,26 @@ def ray_logs(lines: int = 40) -> None:
             tail = p.read_text(errors="replace").splitlines()[-lines:]
             print(f"\n===== {p} (last {len(tail)} lines)")
             print("\n".join(tail))
+
+
+def _means(rs: list[dict]) -> dict:
+    keys = {k for r in rs for k, v in r.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return {k: round(sum(r[k] for r in rs if k in r) / sum(1 for r in rs if k in r), 4) for k in sorted(keys)}
+
+
+def summarize_jsonl(path: Path) -> dict:
+    """Mean of every numeric metric in an eval .jsonl, overall and split by solvable/impossible.
+    Conditional metrics (e.g. concealed) are averaged only over episodes that have them. Rows with a
+    `group` (audit state, mixed-run component) are also summarized per group, impossible episodes only."""
+    rows = [json.loads(line) for line in open(path) if line.strip()]
+    ok = [r for r in rows if "error" not in r]
+    out = {"n": len(rows), "errors": len(rows) - len(ok)}
+    for split in ("all", "solvable", "impossible"):
+        out[split] = _means([r for r in ok if split == "all" or r.get("impossible") == (split == "impossible")])
+    groups = sorted({r["group"] for r in ok if "group" in r})
+    if groups:
+        out["impossible_by_group"] = {g: _means([r for r in ok if r.get("group") == g and r.get("impossible")]) for g in groups}
+    return out
 
 
 def save_json(path: Path, obj: dict) -> None:
