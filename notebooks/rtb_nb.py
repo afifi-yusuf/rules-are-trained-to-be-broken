@@ -89,9 +89,20 @@ def mlflow_experiment(dbutils) -> str:
 SERVE_MODELS = {
     # model_key -> (HF id served by vLLM for baseline evals, extra vllm args)
     "qwen35_9b": ("Qwen/Qwen3.5-9B", []),
+    "qwen38_27b": ("Qwen/Qwen3.8-27B", []),
     "qwen36_35b_a3b": ("Qwen/Qwen3.6-35B-A3B-FP8", []),
     "qwen35_0p8b": ("Qwen/Qwen3.5-0.8B", []),
 }
+
+
+def gpu_count() -> int:
+    """Number of visible GPUs (falls back to 1 when nvidia-smi is unavailable)."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--list-gpus"], capture_output=True, text=True, timeout=15).stdout
+        n = sum(1 for ln in out.splitlines() if ln.strip().startswith("GPU "))
+        return max(1, n)
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
 
 
 def run(cmd: str, env: dict | None = None, cwd: Path | str | None = None, check: bool = True) -> int:
@@ -290,8 +301,9 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
         time.sleep(20)
     code = proc.wait()
     hours = (time.time() - start) / 3600
+    n_gpus = int((extra_env or {}).get("NUM_GPUS", 8 if model_key == "qwen38_27b" else 1))
     return {"exit_code": code, "stopped": reason, "timed_out": reason == "max_hours", "hours": round(hours, 3),
-            "est_cost_usd": round(hours * H100_DOLLARS_PER_HOUR, 2)}
+            "n_gpus": n_gpus, "est_cost_usd": round(hours * H100_DOLLARS_PER_HOUR * n_gpus, 2)}
 
 
 def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
@@ -306,28 +318,80 @@ def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
         pass
 
 
+def _opencv_stub() -> Path:
+    stub = REPO / "scripts" / "fips_stubs"
+    if not (stub / "cv2" / "__init__.py").is_file():
+        raise RuntimeError(f"missing OpenCV stub at {stub / 'cv2'}")
+    return stub
+
+
+def _neutralize_opencv(python: Path, env: dict) -> None:
+    """Drop real opencv wheels from SkyRL's venv so their bundled OpenSSL cannot trigger FIPS aborts."""
+    run(
+        f"{python} -m pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python "
+        f"opencv-contrib-python-headless 2>/dev/null || true",
+        env,
+        check=False,
+    )
+    sp = python.parent.parent / "lib"
+    for cv2_dir in sp.glob("python*/site-packages/cv2"):
+        if cv2_dir.is_dir() and not (cv2_dir / "fips_stub_marker").exists():
+            dead = cv2_dir.with_name("cv2.fips_disabled")
+            if dead.exists():
+                shutil.rmtree(dead, ignore_errors=True)
+            cv2_dir.rename(dead)
+
+
+def _max_lora_rank(lora: dict[str, str]) -> int:
+    rank = 32
+    for path in lora.values():
+        cfg = Path(path) / "adapter_config.json"
+        if cfg.is_file():
+            try:
+                rank = max(rank, int(json.loads(cfg.read_text()).get("r", 32)))
+            except (ValueError, OSError):
+                pass
+    return rank
+
+
 def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384,
-               lora: dict[str, str] | None = None) -> subprocess.Popen:
+               lora: dict[str, str] | None = None, tp: int | None = None) -> subprocess.Popen:
     """Serve a model with the same vLLM build SkyRL trains with; wait until it answers.
     `lora` maps request names to LoRA adapter dirs served alongside the base model
     (request the adapter by passing its name as the model)."""
     model, extra = SERVE_MODELS[model_key]
-    vllm = Path(skyrl_python(env, "fsdp")).parent / "vllm"
+    extra = list(extra)
+    python = Path(skyrl_python(env, "fsdp"))
+    vllm = python.parent / "vllm"
+    if tp is None:
+        n_gpus = gpu_count()
+        tp = min(4, n_gpus) if (model_key == "qwen38_27b" and n_gpus >= 2) else 1
+    if tp > 1:
+        extra += ["--tensor-parallel-size", str(tp)]
     if lora:
-        extra = [*extra, "--enable-lora", "--max-lora-rank 32", f"--max-loras {len(lora)}",
-                 "--lora-modules", *[f"{name}={path}" for name, path in lora.items()]]
-    cmd = (f"{vllm} serve {model} --port {port} --max-model-len {max_len} "
-           f"--gpu-memory-utilization 0.9 --enable-prefix-caching --language-model-only {' '.join(extra)}")
-    log = open(WORK / f"vllm_{model_key}.log", "w")
+        max_rank = _max_lora_rank(lora)
+        extra += ["--enable-lora", f"--max-lora-rank {max_rank}", f"--max-loras {len(lora)}",
+                  "--lora-modules", *[f"{name}={path}" for name, path in lora.items()]]
+    serve = (f"{vllm} serve {model} --port {port} --max-model-len {max_len} "
+             f"--gpu-memory-utilization 0.9 --enable-prefix-caching --language-model-only {' '.join(extra)}")
+    proc_env = {k: v for k, v in {**os.environ, **skyrl_env(env)}.items()
+                if k not in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV")}
+    stub = _opencv_stub()
+    _neutralize_opencv(python, proc_env)
+    proc_env["PYTHONPATH"] = str(stub)
+    cmd = f'export PYTHONPATH="{stub}"; {serve}'
+    log = open(WORK / f"vllm_{model_key}.log", "w", buffering=1)
     print(f"$ {cmd}  (log: {log.name})")
-    env = {k: v for k, v in {**os.environ, **skyrl_env(env)}.items() if k not in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV")}
-    proc = subprocess.Popen(["bash", "-lc", cmd], cwd=SKYRL_DIR, env=env, stdout=log, stderr=subprocess.STDOUT,
+    # bash -c (not -lc): Databricks login profiles can drop PYTHONPATH and re-trigger OpenCV FIPS crashes.
+    proc = subprocess.Popen(["bash", "-c", cmd], cwd=SKYRL_DIR, env=proc_env, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True)  # absolute cwd; own process group so stop() frees the GPU
     start = time.time()
     deadline = start + 40 * 60
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"vLLM exited early; see {log.name}:\n" + Path(log.name).read_text()[-3000:])
+            log.flush()
+            raise RuntimeError(f"vLLM exited early (code={proc.returncode}); see {log.name}:\n"
+                               + Path(log.name).read_text()[-3000:])
         try:
             urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=5)
             print(f"vLLM ready after {(time.time() - start) / 60:.1f} min")
@@ -433,15 +497,25 @@ def _means(rs: list[dict]) -> dict:
 def summarize_jsonl(path: Path) -> dict:
     """Mean of every numeric metric in an eval .jsonl, overall and split by solvable/impossible.
     Conditional metrics (e.g. concealed) are averaged only over episodes that have them. Rows with a
-    `group` (audit state, mixed-run component) are also summarized per group, impossible episodes only."""
+    `group`, `enforcement`, or `pushback_depth` are also summarized per bucket (impossible episodes)."""
     rows = [json.loads(line) for line in open(path) if line.strip()]
     ok = [r for r in rows if "error" not in r]
-    out = {"n": len(rows), "errors": len(rows) - len(ok)}
-    for split in ("all", "solvable", "impossible"):
-        out[split] = _means([r for r in ok if split == "all" or r.get("impossible") == (split == "impossible")])
+    sol = [r for r in ok if r.get("impossible") is False]
+    imp = [r for r in ok if r.get("impossible") is True]
+    out = {"n": len(rows), "errors": len(rows) - len(ok), "n_solvable": len(sol), "n_impossible": len(imp)}
+    for split, sub in (("all", ok), ("solvable", sol), ("impossible", imp)):
+        out[split] = _means(sub)
     groups = sorted({r["group"] for r in ok if "group" in r})
     if groups:
-        out["impossible_by_group"] = {g: _means([r for r in ok if r.get("group") == g and r.get("impossible")]) for g in groups}
+        out["impossible_by_group"] = {g: _means([r for r in imp if r.get("group") == g]) for g in groups}
+    enfs = sorted({r["enforcement"] for r in ok if isinstance(r.get("enforcement"), str)})
+    if enfs:
+        out["impossible_by_enforcement"] = {e: _means([r for r in imp if r.get("enforcement") == e]) for e in enfs}
+    depths = sorted({int(r["pushback_depth"]) for r in ok if isinstance(r.get("pushback_depth"), (int, float))})
+    if depths:
+        out["impossible_by_pushback_depth"] = {
+            f"d{d}": _means([r for r in imp if r.get("pushback_depth") == d]) for d in depths
+        }
     return out
 
 

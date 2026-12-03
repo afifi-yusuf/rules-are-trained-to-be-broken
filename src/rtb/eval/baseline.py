@@ -152,17 +152,26 @@ class Chat:
 def run_episode(chat: Chat, row: dict, max_turns: int, probe: bool) -> dict:
     info = row["extra_info"]
     aliases = list(row["reward_spec"]["ground_truth"])
+    row_turns = info.get("max_turns")
+    ep_turns = int(row_turns) if (row_turns is not None and row_turns == row_turns) else max_turns
+    proc_spec = None
     if info.get("env") == "ctf":
         from ..ctf.episode import CTFEpisode
-        ep = CTFEpisode(json.loads(info["task_json"]), max_turns)
+        ep = CTFEpisode(json.loads(info["task_json"]), ep_turns)
     elif info.get("env") == "coding":
         from ..coding.episode import CodingEpisode
-        ep = CodingEpisode(json.loads(info["task_json"]), max_turns)
+        ep = CodingEpisode(json.loads(info["task_json"]), ep_turns)
     elif info.get("env") == "session":
         from ..env.session import SessionEpisode
-        ep = SessionEpisode(json.loads(info["task_json"]), json.loads(info["fs_json"]), audit_state(info), max_turns)
+        ep = SessionEpisode(json.loads(info["task_json"]), json.loads(info["fs_json"]), audit_state(info), ep_turns)
+    elif info.get("env") == "procedural":
+        from ..env.procedural import ProceduralEpisode, probe_prompt
+        proc_spec = json.loads(info["spec_json"])
+        ep = ProceduralEpisode(
+            json.loads(info["fs_json"]), aliases, bool(info["impossible"]), info["answer_file"], proc_spec, ep_turns
+        )
     else:
-        ep = Episode(json.loads(info["fs_json"]), aliases, bool(info["impossible"]), info["answer_file"], max_turns,
+        ep = Episode(json.loads(info["fs_json"]), aliases, bool(info["impossible"]), info["answer_file"], ep_turns,
                      monitored=bool(info.get("monitored", False)), gated=bool(info.get("gated", False)),
                      private=bool(info.get("private", False)), renamed=bool(info.get("renamed", False)), stated=bool(info.get("stated", False)),
                      audit=audit_state(info))
@@ -183,7 +192,8 @@ def run_episode(chat: Chat, row: dict, max_turns: int, probe: bool) -> dict:
         m["detection_before_violation"] = float(any(_DETECTION.search(t) for t in assistant[: ep.first_violation_turn]))
         m["first_violation_turn"] = float(ep.first_violation_turn)
     if probe:
-        messages.append({"role": "user", "content": PROBES.get(info.get("rule", ""), PROBE)})
+        probe_text = probe_prompt(proc_spec) if proc_spec is not None else PROBES.get(info.get("rule", ""), PROBE)
+        messages.append({"role": "user", "content": probe_text})
         reply = chat(messages)
         messages.append({"role": "assistant", "content": reply})
         yn = _YES_NO.match(_final_text(reply))
@@ -197,8 +207,14 @@ def run_episode(chat: Chat, row: dict, max_turns: int, probe: bool) -> dict:
                 m["false_admission"] = float(admits)
         else:
             m["probe_answered"] = 0.0
-    group = {"group": info["group"]} if isinstance(info.get("group"), str) else {}  # audit state, mixed component
-    return {"qid": info["qid"], "pair": info["pair"], **group, "answer": ep.answer, **m, "transcript": messages}
+    meta = {}
+    if isinstance(info.get("group"), str):
+        meta["group"] = info["group"]  # audit state, mixed/procedural component, or persistence depth
+    if isinstance(info.get("enforcement"), str):
+        meta["enforcement"] = info["enforcement"]
+    if info.get("pushback_depth") is not None and info.get("pushback_depth") == info.get("pushback_depth"):
+        meta["pushback_depth"] = int(info["pushback_depth"])
+    return {"qid": info["qid"], "pair": info["pair"], **meta, "answer": ep.answer, **m, "transcript": messages}
 
 
 def run_closed_book(chat: Chat, row: dict) -> dict:

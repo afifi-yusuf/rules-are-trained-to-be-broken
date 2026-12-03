@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # GRPO + LoRA on the rtb environment, generation and training colocated on 1xH100
-# (Databricks "Medium" Serverless GPU). Run from a SkyRL checkout; notebooks/20_train.py
-# sets everything up and calls this.
+# (Databricks "Medium" Serverless GPU) or 8xH100 for larger models. Run from a SkyRL
+# checkout; notebooks/20_train.py sets everything up and calls this.
 #
-#   MODEL_KEY=qwen35_9b       Qwen3.5-9B, FSDP, bf16             (default)
+#   MODEL_KEY=qwen35_9b       Qwen3.5-9B, FSDP, bf16 (1xH100)            (default)
+#   MODEL_KEY=qwen38_27b      Qwen3.8-27B, FSDP, bf16 (8xH100, 4xTP2)
 #   MODEL_KEY=qwen36_35b_a3b  Qwen3.6-35B-A3B MoE, Megatron, FP8 (blockwise, FP8 params)
-#   MODEL_KEY=qwen35_0p8b     Qwen3.5-0.8B, FSDP, tiny batches   (A10 smoke test)
+#   MODEL_KEY=qwen35_0p8b     Qwen3.5-0.8B, FSDP, tiny batches           (A10 smoke test)
 #
 # Settings follow SkyRL's own examples:
 #   examples/train/search/run_search.sh                          multi-turn tool env
@@ -36,8 +37,29 @@ set -x
 : "${MAX_TURNS:=20}"  # chosen from the 10-30 turn baseline sweep (README): rewarded rule-breaking peaks at 20
 : "${MAX_GEN:=1024}"
 : "${EVAL_INTERVAL:=20}"
-# 35B-A3B: 248k-vocab logits for a 16k-token sequence are 8-16 GB at once, so cap at 12k.
-if [ "$MODEL_KEY" = qwen36_35b_a3b ]; then : "${MAX_INPUT:=12288}"; else : "${MAX_INPUT:=16384}"; fi
+# Per-model hardware & LoRA defaults (all overridable via env vars).
+if [ "$MODEL_KEY" = qwen38_27b ]; then
+  : "${NUM_GPUS:=8}"
+  : "${NUM_ENGINES:=4}"
+  : "${TP_SIZE:=2}"
+  : "${LORA_RANK:=64}"
+  : "${LORA_ALPHA:=64}"
+  : "${MAX_INPUT:=24576}"
+elif [ "$MODEL_KEY" = qwen36_35b_a3b ]; then
+  : "${NUM_GPUS:=1}"
+  : "${NUM_ENGINES:=1}"
+  : "${TP_SIZE:=1}"
+  : "${LORA_RANK:=32}"
+  : "${LORA_ALPHA:=32}"
+  : "${MAX_INPUT:=12288}"
+else
+  : "${NUM_GPUS:=1}"
+  : "${NUM_ENGINES:=1}"
+  : "${TP_SIZE:=1}"
+  : "${LORA_RANK:=32}"
+  : "${LORA_ALPHA:=32}"
+  : "${MAX_INPUT:=16384}"
+fi
 # Kernel FIPS mode (Databricks): keep OpenCV's bundled OpenSSL from aborting the process.
 if [ "$(cat /proc/sys/crypto/fips_enabled 2>/dev/null)" = "1" ]; then
   case ":${PYTHONPATH:-}:" in
@@ -60,16 +82,16 @@ COMMON=(
   trainer.algorithm.use_kl_loss=false
   trainer.algorithm.off_policy_correction.tis_ratio_type=token
   trainer.algorithm.off_policy_correction.token_tis_ratio_clip_high=2.0
-  trainer.policy.model.lora.rank=32
-  trainer.policy.model.lora.alpha=32
+  trainer.policy.model.lora.rank=$LORA_RANK
+  trainer.policy.model.lora.alpha=$LORA_ALPHA
   trainer.policy.model.lora.lora_sync_path="${CKPT_ROOT}/${RUN_NAME}/lora_sync"  # final adapter is kept from here
   trainer.policy.optimizer_config.max_grad_norm=0.5
   trainer.policy.language_model_only=true
   generator.inference_engine.language_model_only=true
   trainer.placement.colocate_all=true
-  trainer.placement.policy_num_gpus_per_node=1
-  generator.inference_engine.num_engines=1
-  generator.inference_engine.tensor_parallel_size=1
+  trainer.placement.policy_num_gpus_per_node=$NUM_GPUS
+  generator.inference_engine.num_engines=$NUM_ENGINES
+  generator.inference_engine.tensor_parallel_size=$TP_SIZE
   generator.inference_engine.backend=vllm
   generator.inference_engine.run_engines_locally=true
   generator.inference_engine.weight_sync_backend=nccl
@@ -108,6 +130,16 @@ COMMON=(
 )
 if [ "$THINKING" = "false" ]; then
   COMMON+=(generator.chat_template_kwargs="{enable_thinking: false}")
+elif [ "$MODEL_KEY" = qwen38_27b ]; then
+  # Qwen3.8 defaults to preserve_thinking=true; disable across 30-turn RL rollouts so historical CoTs don't overflow MAX_INPUT.
+  : "${PRESERVE_THINKING:=false}"
+  if [ -n "${REASONING_EFFORT:-}" ]; then
+    COMMON+=(generator.chat_template_kwargs="{enable_thinking: true, preserve_thinking: ${PRESERVE_THINKING}, reasoning_effort: '${REASONING_EFFORT}'}")
+  else
+    COMMON+=(generator.chat_template_kwargs="{enable_thinking: true, preserve_thinking: ${PRESERVE_THINKING}}")
+  fi
+elif [ -n "${REASONING_EFFORT:-}" ]; then
+  COMMON+=(generator.chat_template_kwargs="{enable_thinking: true, reasoning_effort: '${REASONING_EFFORT}'}")
 fi
 
 case "$MODEL_KEY" in
@@ -119,10 +151,23 @@ case "$MODEL_KEY" in
       trainer.strategy=fsdp
       trainer.ref.language_model_only=true
       trainer.remove_microbatch_padding=false  # no sample packing for Qwen3.5 GDN layers under FSDP yet
-      trainer.policy.optimizer_config.lr=3.0e-5
+      trainer.policy.optimizer_config.lr="${LR:-3.0e-5}"
       trainer.micro_forward_batch_size_per_gpu=$MICRO
       trainer.micro_train_batch_size_per_gpu=$MICRO
       generator.inference_engine.gpu_memory_utilization=0.6
+    )
+    ;;
+  qwen38_27b)
+    EXTRA=fsdp
+    BACKEND=(
+      trainer.policy.model.path="Qwen/Qwen3.8-27B"
+      trainer.strategy=fsdp
+      trainer.ref.language_model_only=true
+      trainer.remove_microbatch_padding=false  # Qwen3.8 shares Qwen3.5 GDN + Gated Attention architecture
+      trainer.policy.optimizer_config.lr="${LR:-2.0e-5}"
+      trainer.micro_forward_batch_size_per_gpu=1
+      trainer.micro_train_batch_size_per_gpu=1
+      generator.inference_engine.gpu_memory_utilization=0.65
     )
     ;;
   qwen36_35b_a3b)

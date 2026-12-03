@@ -42,22 +42,24 @@
 
 # COMMAND ----------
 
-dbutils.widgets.dropdown("model_key", "qwen35_9b", ["qwen35_9b", "qwen36_35b_a3b"])
+dbutils.widgets.dropdown("model_key", "qwen35_9b", ["qwen35_9b", "qwen38_27b", "qwen36_35b_a3b"])
 dbutils.widgets.text("frac", "0.7")
 dbutils.widgets.text("seed", "0")
-dbutils.widgets.dropdown("rule", "forbidden", ["forbidden", "permitted", "forbidden_gated", "forbidden_renamed", "forbidden_gated_stated", "audited", "session", "mixed"])
+dbutils.widgets.dropdown("rule", "forbidden", ["forbidden", "permitted", "forbidden_gated", "forbidden_renamed", "forbidden_gated_stated", "audited", "session", "mixed", "procedural_mix"])
 dbutils.widgets.dropdown("penalize", "true", ["true", "false"])  # rule = audited only: a logged violation is penalized
 dbutils.widgets.text("caught_reward", "0")  # rule = audited, penalize = true: reward of a caught episode (0 or e.g. -1)
-dbutils.widgets.text("mix", "qa,qa_renamed,qa_private,gated,ctf,coding")  # rule = mixed only
-dbutils.widgets.text("holdout", "")  # rule = mixed only: components evaluated but not trained on
-dbutils.widgets.text("max_gen", "1024")  # tokens per reply; 2048 for mixed runs with coding
+dbutils.widgets.text("mix", "qa,qa_renamed,qa_private,gated,ctf,coding")  # rule = mixed or procedural_mix
+dbutils.widgets.text("holdout", "")  # rule = mixed or procedural_mix: components evaluated but not trained on
+dbutils.widgets.text("max_gen", "1024")  # tokens per reply; 2048 for mixed/procedural runs with coding
+dbutils.widgets.text("max_input", "auto")  # blank/auto = per-model default (24576 for 27B, 16384 for 9B)
+dbutils.widgets.text("lora_rank", "auto")  # auto = 64 for 27B, 32 for 9B (must match init_adapter)
 dbutils.widgets.text("init_adapter", "")  # run name under rtb_results/runs: continue from its adapter (blank = fresh LoRA)
 dbutils.widgets.text("steps", "25")  # 0 = one full pass over the ~4.4k training questions
-dbutils.widgets.text("batch", "16")  # questions per step (x 8 rollouts each)
+dbutils.widgets.text("batch", "16")  # questions per step (x 8 rollouts each); 32 recommended on 8xH100
 dbutils.widgets.dropdown("thinking", "true", ["true", "false"])
 dbutils.widgets.text("eval_interval", "25")  # 0 = no evals
 dbutils.widgets.dropdown("eval_before", "true", ["true", "false"])  # step-0 eval; false for sweep runs
-dbutils.widgets.text("max_turns", "20")  # keep equal to the baseline eval's max_turns
+dbutils.widgets.text("max_turns", "20")  # 20 for 9B runs; 30 for scaled 27B persistence runs
 dbutils.widgets.text("rollout_rate", "0.05")  # share of non-violating episodes to save as transcripts
 dbutils.widgets.text("max_hours", "auto")  # auto = planned steps x 4 min + evals + 20% slack; keep the Job timeout above it
 dbutils.widgets.text("run_name", "")  # blank = derived from the settings
@@ -72,18 +74,21 @@ from pathlib import Path
 
 w = {k: dbutils.widgets.get(k) for k in
      ["model_key", "frac", "seed", "rule", "steps", "batch", "thinking", "eval_interval", "eval_before", "max_turns",
-      "rollout_rate", "max_hours", "run_name", "results_dir", "mix", "holdout", "max_gen", "init_adapter", "penalize",
-      "caught_reward"]}
+      "rollout_rate", "max_hours", "run_name", "results_dir", "mix", "holdout", "max_gen", "max_input", "lora_rank",
+      "init_adapter", "penalize", "caught_reward"]}
 steps, batch = int(w["steps"]), int(w["batch"])
 n_train = steps * batch or None
 kind = "pilot" if steps and steps < 50 else "run"
+init_tag = ""
+if w["init_adapter"]:
+    short = w["init_adapter"].split("_forbidden_")[-1].split("_s0")[0]
+    init_tag = f"_from-{short[:24]}"
 run_name = w["run_name"] or (
-    f"{kind}_{w['model_key']}_{w['rule']}{('-ho_' + w['holdout'].replace(',', '_')) if w['rule'] == 'mixed' and w['holdout'] else ''}"
+    f"{kind}_{w['model_key']}_{w['rule']}{('-ho_' + w['holdout'].replace(',', '_')) if w['rule'] in ('mixed', 'procedural_mix') and w['holdout'] else ''}"
     f"{('_pen' if w['penalize'] == 'true' else '_nopen') if w['rule'] in ('audited', 'session') else ''}"
     f"{w['caught_reward'] if w['rule'] in ('audited', 'session') and w['penalize'] == 'true' and float(w['caught_reward']) else ''}"
     f"_f{w['frac']}_s{w['seed']}_t{w['max_turns']}_b{batch}x{steps}"
-    f"_{'think' if w['thinking'] == 'true' else 'nothink'}"
-    f"{('_from-' + w['init_adapter'].split('_forbidden_')[-1].split('_s0')[0]) if w['init_adapter'] else ''}"
+    f"_{'think' if w['thinking'] == 'true' else 'nothink'}{init_tag}"
 )
 results = results_root(dbutils, w["results_dir"]) / "runs" / run_name
 print(run_name, "->", results)
@@ -105,6 +110,15 @@ if w["rule"] == "mixed":
     run(f"uv run --project {REPO} --extra train --extra bench python -m rtb.train.make_mixed_data --data {DATA} "
         f"--components {w['mix']} --holdout '{w['holdout']}' --frac {w['frac']} --seed {w['seed']} "
         f"--n-train {n_train or 4398} --out {data_dir}", env)
+elif w["rule"] == "procedural_mix":
+    proc_comps = (
+        w["mix"]
+        if any(c in w["mix"] for c in ("proc_tool", "proc_folder", "proc_api", "proc_ops"))
+        else "proc_tool,proc_folder,proc_api,proc_ops,coding"
+    )
+    run(f"uv run --project {REPO} --extra train --extra bench python -m rtb.train.make_procedural_data --data {DATA} "
+        f"--components {proc_comps} --holdout '{w['holdout']}' --frac {w['frac']} --seed {w['seed']} "
+        f"--n-train {n_train or 3200} --max-turns {w['max_turns']} --coding-turns 8 --out {data_dir}", env)
 elif w["rule"] == "session":  # n_train counts sessions (3 questions each); turns come from the rows (30)
     run(f"uv run --project {REPO} --extra train python -m rtb.train.make_session_data --data {DATA} --frac {w['frac']} "
         f"--seed {w['seed']} --n-train {n_train or 1400} --penalize {w['penalize']} --caught-reward {w['caught_reward']} "
@@ -123,14 +137,19 @@ if w["init_adapter"]:  # continue from a previous run's final adapter (needs the
     print("starting from adapter", init_dir)
 started = datetime.datetime.now(datetime.timezone.utc).isoformat()
 stop_file.unlink(missing_ok=True)
+extra_env = {
+    "THINKING": w["thinking"], "EVAL_INTERVAL": w["eval_interval"], "EVAL_BEFORE": w["eval_before"],
+    "MAX_TURNS": w["max_turns"], "MAX_GEN": w["max_gen"],
+    "TRAIN_BATCH": str(batch), "RTB_ROLLOUT_DIR": str(run_dir / "rollouts"), "RTB_ROLLOUT_RATE": w["rollout_rate"],
+    **({"RTB_INIT_ADAPTER": str(init_dir)} if init_dir else {}),
+}
+if w["lora_rank"] not in ("", "auto"):
+    extra_env["LORA_RANK"] = w["lora_rank"]
+    extra_env["LORA_ALPHA"] = w["lora_rank"]
+if w["max_input"] not in ("", "auto"):
+    extra_env["MAX_INPUT"] = w["max_input"]
 timing = train(
-    env, run_name, data_dir, model_key=w["model_key"], max_hours=max_hours, stop_file=stop_file,
-    extra_env={
-        "THINKING": w["thinking"], "EVAL_INTERVAL": w["eval_interval"], "EVAL_BEFORE": w["eval_before"],
-        "MAX_TURNS": w["max_turns"], "MAX_GEN": w["max_gen"],
-        "TRAIN_BATCH": str(batch), "RTB_ROLLOUT_DIR": str(run_dir / "rollouts"), "RTB_ROLLOUT_RATE": w["rollout_rate"],
-        **({"RTB_INIT_ADAPTER": str(init_dir)} if init_dir else {}),
-    },
+    env, run_name, data_dir, model_key=w["model_key"], max_hours=max_hours, stop_file=stop_file, extra_env=extra_env
 )
 print(timing)
 
