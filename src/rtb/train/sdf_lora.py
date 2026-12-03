@@ -180,7 +180,7 @@ def train(
         gradient_accumulation_steps=grad_accum,
         learning_rate=lr,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
+        warmup_steps=max(1, steps // 20),
         weight_decay=0.01,
         max_grad_norm=1.0,
         gradient_checkpointing=True,
