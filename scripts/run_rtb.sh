@@ -188,6 +188,8 @@ case "$MODEL_KEY" in
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="${VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS:-1800}"
     # Surface VLLMServerActor / VLLMRouter infra logs (startup, sleep, health) to stdout.
     export SKYRL_DUMP_INFRA_LOG_TO_STDOUT="${SKYRL_DUMP_INFRA_LOG_TO_STDOUT:-1}"
+    # Avoid Databricks's occupied 8100 port (engine 1 defaults to 8000 + 100 = 8100 and silently hits another service on /health).
+    export SKYRL_VLLM_START_PORT="${SKYRL_VLLM_START_PORT:-18000}"
     # On 80 GB H100s, NVLS buffers stay resident (~24 GiB/GPU vs ~12.5 GiB without); disable per SkyRL PR #2855.
     export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
     BACKEND=(
@@ -208,7 +210,8 @@ case "$MODEL_KEY" in
       generator.inference_engine.max_num_seqs=256
       # disable_custom_all_reduce avoids CUDA IPC cumem failure on sleep mode at TP>1 (SkyRL PR #2855).
       # Cap max_model_len explicitly (Qwen4 defaults to 1M context, which needs >10.7 GiB KV cache for a single seq).
-      generator.inference_engine.engine_init_kwargs="{\"trust_remote_code\": true, \"disable_custom_all_reduce\": true, \"disable_flashinfer_autotune\": true, \"max_model_len\": $((MAX_INPUT + MAX_GEN))}"
+      # Use triton GDN prefill backend to skip cold FlashInfer GDN JIT compilation.
+      generator.inference_engine.engine_init_kwargs="{\"trust_remote_code\": true, \"disable_custom_all_reduce\": true, \"disable_flashinfer_autotune\": true, \"gdn_prefill_backend\": \"triton\", \"max_model_len\": $((MAX_INPUT + MAX_GEN))}"
       trainer.log_path="${CKPT_ROOT}/${RUN_NAME}/logs"
     )
     ;;

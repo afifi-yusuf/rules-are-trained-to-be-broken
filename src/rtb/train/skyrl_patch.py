@@ -30,6 +30,57 @@ BUF_CAST_MARKER = "# rtb patch: preserve int buffers"
 FSDP_STRATEGY_TARGET = "skyrl/backends/skyrl_train/distributed/fsdp_strategy.py"
 SCHED_OLD = "from transformers.trainer import get_scheduler"
 SCHED_NEW = "from transformers.optimization import get_scheduler"
+
+# Guard `find_and_reserve_port` against ports already bound on a specific IP / IPv6 interface
+# (e.g. Databricks port 8100), where `bind(("", port))` with SO_REUSEADDR falsely succeeds
+# and subsequently hijacks `GET /health` from `VLLMServerActor`.
+COMMON_TARGET = "skyrl/backends/skyrl_train/inference_servers/common.py"
+PORT_RESERVE_OLD = """            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", port))
+            sock.listen(1)
+            return port, sock"""
+PORT_RESERVE_MARKER = "# rtb patch: probe active listener"
+PORT_RESERVE_NEW = f"""            {PORT_RESERVE_MARKER}
+            _busy = False
+            _hosts = ["127.0.0.1"]
+            try:
+                _nip = get_node_ip()
+                if _nip and _nip not in _hosts:
+                    _hosts.append(_nip)
+            except Exception:
+                pass
+            for _h in _hosts:
+                try:
+                    _af = socket.AF_INET6 if is_ipv6_address(_h) else socket.AF_INET
+                    with socket.socket(_af, socket.SOCK_STREAM) as _probe:
+                        _probe.settimeout(0.05)
+                        if _probe.connect_ex((_h, port)) == 0:
+                            _busy = True
+                            break
+                except OSError:
+                    pass
+            if _busy:
+                port += 1
+                continue
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", port))
+            sock.listen(1)
+            return port, sock"""
+
+# Surface non-200 /health responses (e.g. port hijacked by another host service) instead of silently looping.
+VLLM_ACTOR_TARGET = "skyrl/backends/skyrl_train/inference_servers/vllm_server_actor.py"
+HEALTH_OLD = """                    resp = await client.get(url, timeout=5.0)
+                    if resp.status_code == 200:
+                        logger.info(f"Server {self._ip}:{self._port} is healthy")
+                        return"""
+HEALTH_MARKER = "# rtb patch: log non-200 health"
+HEALTH_NEW = f"""                    resp = await client.get(url, timeout=5.0)
+                    if resp.status_code == 200:
+                        logger.info(f"Server {{self._ip}}:{{self._port}} is healthy")
+                        return
+                    logger.warning(f"Health probe {{url}} returned HTTP {{resp.status_code}}")  {HEALTH_MARKER}"""
 BLOCK = f"""                {MARKER} (SkyRL's init_adapter_path is Megatron-only)
                 import os as _rtb_os
                 if _rtb_os.environ.get("RTB_INIT_ADAPTER"):
@@ -103,6 +154,20 @@ def apply(skyrl_dir: Path) -> bool:
         ftext = fsdp_path.read_text()
         if SCHED_OLD in ftext:
             fsdp_path.write_text(ftext.replace(SCHED_OLD, SCHED_NEW, 1))
+            changed = True
+
+    common_path = skyrl_dir / COMMON_TARGET
+    if common_path.is_file():
+        ctext = common_path.read_text()
+        if PORT_RESERVE_MARKER not in ctext and PORT_RESERVE_OLD in ctext:
+            common_path.write_text(ctext.replace(PORT_RESERVE_OLD, PORT_RESERVE_NEW, 1))
+            changed = True
+
+    actor_path = skyrl_dir / VLLM_ACTOR_TARGET
+    if actor_path.is_file():
+        atext = actor_path.read_text()
+        if HEALTH_MARKER not in atext and HEALTH_OLD in atext:
+            actor_path.write_text(atext.replace(HEALTH_OLD, HEALTH_NEW, 1))
             changed = True
 
     return changed

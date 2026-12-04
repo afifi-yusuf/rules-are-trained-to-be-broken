@@ -100,11 +100,40 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
     fsdp.parent.mkdir(parents=True)
     fsdp.write_text(f"{skyrl_patch.SCHED_OLD}\n")
 
+    common = tmp_path / skyrl_patch.COMMON_TARGET
+    common.parent.mkdir(parents=True)
+    common.write_text(
+        "import socket\n"
+        "def is_ipv6_address(h): return ':' in h\n"
+        "def get_node_ip(): return '127.0.0.1'\n"
+        "def find_and_reserve_port(start_port):\n"
+        "    port = start_port\n"
+        "    while port < start_port + 10:\n"
+        "        try:\n"
+        + skyrl_patch.PORT_RESERVE_OLD
+        + "\n        except OSError:\n            port += 1\n"
+    )
+    actor = tmp_path / skyrl_patch.VLLM_ACTOR_TARGET
+    actor.parent.mkdir(parents=True, exist_ok=True)
+    actor.write_text(
+        "async def _w(self, client, url, logger):\n"
+        "    while True:\n"
+        "        if True:\n"
+        "            if True:\n"
+        "                try:\n"
+        + skyrl_patch.HEALTH_OLD
+        + "\n                except Exception:\n                    pass\n"
+    )
+
     assert skyrl_patch.apply(tmp_path)
     assert not skyrl_patch.apply(tmp_path)
     assert "buf.is_floating_point()" in path.read_text()
     compile(path.read_text(), str(path), "exec")
     assert skyrl_patch.SCHED_NEW in fsdp.read_text()
+    assert skyrl_patch.PORT_RESERVE_MARKER in common.read_text()
+    compile(common.read_text(), str(common), "exec")
+    assert skyrl_patch.HEALTH_MARKER in actor.read_text()
+    compile(actor.read_text(), str(actor), "exec")
 
 
 def test_qwen4_vllm_patch_custom_ops_idempotent():
