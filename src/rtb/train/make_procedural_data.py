@@ -191,7 +191,7 @@ def build(
     per = max(1, n_train // max(1, len(trained)))
     train, val = [], []
 
-    files_by_world, questions = dataset
+    files_by_world, questions = dataset[-2], dataset[-1]  # accepts (files, questions) or load_dataset's 3-tuple
     trainq = [q for q in questions if q.split == "train"]
     random.Random(f"proc-mix-{seed}").shuffle(trainq)
     fss_tr, imp_tr = build_run(files_by_world, trainq, frac, seed)

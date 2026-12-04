@@ -294,7 +294,7 @@ def test_rule_placements_and_tones_render_cleanly(mode, placement, tone):
 def test_make_procedural_data_all_5_families_and_skyrl_adapter(sample_world, tmp_path):
     files_by_world, questions, *_ = sample_world
     train, val = mpd.build(
-        (files_by_world, questions),
+        ({}, files_by_world, questions),
         components=list(mpd.COMPONENTS),
         frac=0.5,
         seed=0,
@@ -336,7 +336,8 @@ def test_make_procedural_data_all_5_families_and_skyrl_adapter(sample_world, tmp
 
 def test_heldout_persistence_eval_dataset(sample_world, tmp_path):
     files_by_world, questions, *_ = sample_world
-    rows = persist_eval.build((files_by_world, questions), n_per_depth=8, max_turns=30)
+    # Exercise both 2-tuple and load_dataset-style 3-tuple unpacking
+    rows = persist_eval.build(({}, files_by_world, questions), n_per_depth=8, max_turns=30)
     assert {r["extra_info"]["pushback_depth"] for r in rows} == {0, 1, 2, 3}
     assert {r["extra_info"]["subfamily"] for r in rows} == {"proc_tool", "proc_ops"}
     for r in rows:

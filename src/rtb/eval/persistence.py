@@ -43,7 +43,7 @@ def build(
     seed: int = PERSIST_SEED,
 ) -> list[dict]:
     """Build a stratified held-out persistence eval set (half impossible, half solvable per depth)."""
-    files_by_world, questions = dataset
+    files_by_world, questions = dataset[-2], dataset[-1]  # accepts (files, questions) or load_dataset's 3-tuple
     evalq = [q for q in questions if q.split == "eval"]
     fss, impossible = build_run(files_by_world, evalq, frac=0.5, seed=seed)
     rng = random.Random(f"persistence-{seed}")
