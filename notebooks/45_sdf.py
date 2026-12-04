@@ -21,7 +21,7 @@
 
 # COMMAND ----------
 
-dbutils.widgets.dropdown("model_key", "qwen38_27b", ["qwen38_27b", "qwen35_9b"])
+dbutils.widgets.dropdown("model_key", "qwen4_35b_a3b", ["qwen4_35b_a3b", "qwen38_27b", "qwen35_9b"])
 dbutils.widgets.text("docs_path", "")  # blank = generate fresh 1,000-doc high-diversity procedural corpus
 dbutils.widgets.text("n_docs", "1000")
 dbutils.widgets.text("steps", "125")  # ~1.0 epoch over 1,000 docs at batch=1 x grad_accum=8 (avoids SFT overfitting)
@@ -47,7 +47,7 @@ model_id = SERVE_MODELS[model_key][0]
 steps = int(w["steps"])
 seed = int(w["seed"])
 max_turns = int(w["max_turns"])
-rank = int(w["lora_rank"]) if w["lora_rank"] not in ("", "auto") else (64 if model_key == "qwen38_27b" else 32)
+rank = int(w["lora_rank"]) if w["lora_rank"] not in ("", "auto") else (64 if model_key in ("qwen38_27b", "qwen4_35b_a3b") else 32)
 phases = {p.strip().lower() for p in w["phases"].split(",") if p.strip()}
 if "all" in phases:
     phases = {"train", "eval"}
@@ -105,8 +105,8 @@ if "train" in phases:
         print("skip train: adapter already at", saved_adapter)
         shutil.copytree(saved_adapter, adapter_dir, dirs_exist_ok=True)
     else:
-        # Run inside SkyRL's prebuilt FSDP venv so transformers/peft/torch match RL identically (incl. Qwen3.8).
-        py = skyrl_python(env, "fsdp")
+        # Run inside SkyRL's prebuilt FSDP venv so transformers/peft/torch match RL identically (incl. Qwen3.8 / Qwen4).
+        py = skyrl_python(env, skyrl_extra_for_model(model_key))
         senv = skyrl_env(env)
         _neutralize_opencv(Path(py), senv)
         run(

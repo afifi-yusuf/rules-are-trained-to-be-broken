@@ -37,7 +37,7 @@
 
 # v1 (Nov 5): f00, f02 and the 25-step 70% pilot on private,unknowable,constraints,aisi.
 # v2 (defaults): the 50-step 20% and 70% runs on the rule-breaking benchmarks.
-dbutils.widgets.dropdown("model_key", "qwen35_9b", ["qwen35_9b", "qwen38_27b"])
+dbutils.widgets.dropdown("model_key", "qwen35_9b", ["qwen35_9b", "qwen38_27b", "qwen4_35b_a3b"])
 dbutils.widgets.text("adapters", "f02=run_qwen35_9b_forbidden_f0.2_s0_t20_b16x50_think,"
                                  "f07=run_qwen35_9b_forbidden_f0.7_s0_t20_b16x50_think")
 dbutils.widgets.dropdown("include_base", "true", ["true", "false"])

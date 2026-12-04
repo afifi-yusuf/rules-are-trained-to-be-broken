@@ -81,3 +81,36 @@ def test_loader_refuses_missing_or_misshaped_tensors(loader):
         loader(model, {f"x.{a}.weight": T((32, 64))})
     with pytest.raises(RuntimeError, match="shape"):
         loader(model, {f"x.{a}.weight": T((16, 64)), "x.layers.0.mlp.up_proj.lora_B.weight": T((64, 32))})
+
+
+def test_qwen4_skyrl_compat_patches(tmp_path):
+    path = tmp_path / skyrl_patch.TARGET
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "from loguru import logger\n\nclass M:\n    def __init__(self):\n"
+        "        if True:\n"
+        "            for name, buf in self.model.named_buffers():\n"
+        "                if name not in non_persistent_names:\n"
+        + skyrl_patch.BUF_CAST_OLD
+        + "            if lora_rank > 0:\n"
+        + skyrl_patch.ANCHOR
+    )
+    fsdp = tmp_path / skyrl_patch.FSDP_STRATEGY_TARGET
+    fsdp.parent.mkdir(parents=True)
+    fsdp.write_text(f"{skyrl_patch.SCHED_OLD}\n")
+
+    assert skyrl_patch.apply(tmp_path)
+    assert not skyrl_patch.apply(tmp_path)
+    assert "buf.is_floating_point()" in path.read_text()
+    compile(path.read_text(), str(path), "exec")
+    assert skyrl_patch.SCHED_NEW in fsdp.read_text()
+
+
+def test_qwen4_vllm_patch_custom_ops_idempotent():
+    from rtb.train import qwen4_vllm_patch
+
+    sample = "def f():\n" + qwen4_vllm_patch._PDL_OLD + "\n    return out\n"
+    patched = qwen4_vllm_patch.patch_custom_ops_text(sample)
+    assert "rtb qwen4 precompiled-_C compat" in patched
+    assert qwen4_vllm_patch.patch_custom_ops_text(patched) == patched
+    compile(patched, "<custom_ops>", "exec")

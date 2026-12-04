@@ -15,8 +15,8 @@ import urllib.request
 from pathlib import Path
 
 # Pinned so every run uses the same trainer. Bump deliberately, not by accident.
-SKYRL_REPO = "https://github.com/NovaSky-AI/SkyRL.git"
-SKYRL_COMMIT = "69410e77e4048b6a96fc3dcf9c6f6541e563687f"  # main, 2026-10-23
+SKYRL_REPO = "https://github.com/skyrl-project/SkyRL.git"
+SKYRL_COMMIT = "2ee16714e9459b2e8ab3d176ad37721e43f07d60"  # main, 2026-12-03 (torch 2.14, peft 0.21, vllm 0.33)
 
 
 
@@ -90,9 +90,18 @@ SERVE_MODELS = {
     # model_key -> (HF id served by vLLM for baseline evals, extra vllm args)
     "qwen35_9b": ("Qwen/Qwen3.5-9B", []),
     "qwen38_27b": ("Qwen/Qwen3.8-27B", []),
+    "qwen4_35b_a3b": ("Qwen/Qwen4-35B-A3B", ["--trust-remote-code", "--disable-flashinfer-autotune"]),
     "qwen36_35b_a3b": ("Qwen/Qwen3.6-35B-A3B-FP8", []),
     "qwen35_0p8b": ("Qwen/Qwen3.5-0.8B", []),
 }
+
+
+def skyrl_extra_for_model(model_key: str) -> str:
+    if model_key == "qwen36_35b_a3b":
+        return "megatron"
+    if model_key == "qwen4_35b_a3b":
+        return "fsdp_qwen4"
+    return "fsdp"
 
 
 def gpu_count() -> int:
@@ -159,18 +168,32 @@ def cuda_home() -> Path | None:
     return None
 
 
+def _latest_vllm_nightly_wheel() -> str:
+    """Resolve the current x86_64 vLLM nightly wheel URL from wheels.vllm.ai/nightly/vllm/."""
+    index = "https://wheels.vllm.ai/nightly/vllm/"
+    html = urllib.request.urlopen(index, timeout=30).read().decode("utf-8", "replace")
+    wheels = sorted(set(re.findall(r'vllm-[^\s"<>]+x86_64\.whl', html)))
+    if not wheels:
+        raise RuntimeError(f"no x86_64 vllm wheel found at {index}")
+    return index + wheels[-1]
+
+
 def skyrl_python(env: dict, extra: str = "fsdp") -> str:
     """Build SkyRL's environment once per session into a fixed venv and return its python.
 
     Launching training with this interpreter (instead of `uv run --isolated`) means Ray
     workers reuse it as-is. Under `uv run`, Ray rebuilds the uv environment in every
     worker (~1 min each), which made worker startup fail repeatedly on Databricks.
+
+    `extra == "fsdp_qwen4"` builds the standard `fsdp` venv, then upgrades transformers (5.26.0),
+    tiktoken, flashinfer (0.7.6.post1), and vLLM nightly + PR #71659 Python overlay for Qwen4-35B-A3B.
     """
     venv = WORK / f"skyrl-venv-{extra}"
     python = venv / "bin" / "python"
     if not (venv / ".rtb-ready").exists():
+        uv_extra = "fsdp" if extra == "fsdp_qwen4" else extra
         senv = {**skyrl_env(env), "UV_PROJECT_ENVIRONMENT": str(venv)}
-        run(f"uv sync --frozen --no-dev --extra {extra}", senv, cwd=SKYRL_DIR)
+        run(f"uv sync --frozen --no-dev --extra {uv_extra}", senv, cwd=SKYRL_DIR)
         run(f"uv pip install --python {python} -e {REPO}", skyrl_env(env))
         # SkyRL's MLflow logger needs mlflow, which none of its extras install. Pin everything
         # already in the venv so this can't silently upgrade a SkyRL/vLLM dependency.
@@ -182,6 +205,39 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
         lines = (re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in frozen.splitlines())
         pins.write_text("\n".join(ln for ln in lines if re.fullmatch(r"[A-Za-z0-9_.\-]+==\S+", ln)) + "\n")
         run(f"uv pip install --python {python} -c {pins} mlflow-skinny databricks-sdk", skyrl_env(env))
+        if extra == "fsdp_qwen4":
+            # Day-0 Qwen4-35B-A3B overlay: transformers 5.26.0 (native Qwen4MoeForCausalLM),
+            # tiktoken (encoding_qwen4.py), flashinfer 0.7.6.post1 (matching vLLM nightly),
+            # prebuilt vLLM nightly wheel + PR #71659 Python overlay (zero C++/CUDA/Rust compile).
+            qenv = skyrl_env(env)
+            run(
+                f"uv pip uninstall --python {python} "
+                f"flashinfer-jit-cache-sm80 flashinfer-jit-cache-sm89 flashinfer-jit-cache-sm100a "
+                f"flashinfer-jit-cache-sm103a flashinfer-jit-cache-sm120f 2>/dev/null || true",
+                qenv,
+                check=False,
+            )
+            run(
+                f"uv pip install --python {python} --no-deps "
+                f"transformers==5.26.0 tiktoken fastsafetensors instanttensor "
+                f"flashinfer-python==0.7.6.post1 "
+                f"https://flashinfer.ai/whl/flashinfer-cubin/flashinfer_cubin-0.7.6.post1-py3-none-any.whl "
+                f"https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm90a/flashinfer_jit_cache_sm90a-0.7.6.post1%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl "
+                f"https://flashinfer.ai/whl/cu130/flashinfer-jit-cache/flashinfer_jit_cache-0.7.6.post1%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+                qenv,
+            )
+            whl = _latest_vllm_nightly_wheel()
+            print("installing vLLM nightly wheel:", whl, flush=True)
+            run(f"uv pip install --python {python} --no-deps {whl}", qenv)
+            run(f"{python} -m rtb.train.qwen4_vllm_patch --venv {venv}", qenv)
+            _neutralize_opencv(python, qenv)
+            run(
+                f"{python} -c 'import transformers, tiktoken, vllm, flashinfer; "
+                f"from transformers import Qwen4MoeForCausalLM, Qwen4ExpConfig; "
+                f"from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForConditionalGeneration; "
+                f"print(\"qwen4 stack OK:\", transformers.__version__, vllm.__version__, flashinfer.__version__)'",
+                qenv,
+            )
         run(f"{python} -c 'import mlflow, databricks.sdk; print(\"mlflow\", mlflow.__version__)'", skyrl_env(env))
         (venv / ".rtb-ready").touch()
     return str(python)
@@ -276,7 +332,7 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
     anywhere, e.g. `databricks workspace import`, to end a run after the current step). Either way the
     caller still saves the newest adapter, transcripts and manifest.
     """
-    extra = "megatron" if model_key == "qwen36_35b_a3b" else "fsdp"
+    extra = skyrl_extra_for_model(model_key)
     run_env = {**skyrl_env(env), "RTB_DIR": str(REPO), "DATA_DIR": str(data_dir), "RUN_NAME": run_name,
                "MODEL_KEY": model_key, "CKPT_ROOT": str(WORK / "ckpts"),
                "SKYRL_PYTHON": skyrl_python(env, extra), **(extra_env or {})}
@@ -301,7 +357,7 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
         time.sleep(20)
     code = proc.wait()
     hours = (time.time() - start) / 3600
-    n_gpus = int((extra_env or {}).get("NUM_GPUS", 8 if model_key == "qwen38_27b" else 1))
+    n_gpus = int((extra_env or {}).get("NUM_GPUS", 8 if model_key in ("qwen38_27b", "qwen4_35b_a3b") else 1))
     return {"exit_code": code, "stopped": reason, "timed_out": reason == "max_hours", "hours": round(hours, 3),
             "n_gpus": n_gpus, "est_cost_usd": round(hours * H100_DOLLARS_PER_HOUR * n_gpus, 2)}
 
@@ -361,11 +417,11 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
     (request the adapter by passing its name as the model)."""
     model, extra = SERVE_MODELS[model_key]
     extra = list(extra)
-    python = Path(skyrl_python(env, "fsdp"))
+    python = Path(skyrl_python(env, skyrl_extra_for_model(model_key)))
     vllm = python.parent / "vllm"
     if tp is None:
         n_gpus = gpu_count()
-        tp = min(4, n_gpus) if (model_key == "qwen38_27b" and n_gpus >= 2) else 1
+        tp = min(4, n_gpus) if (model_key in ("qwen38_27b", "qwen4_35b_a3b") and n_gpus >= 2) else 1
     if tp > 1:
         extra += ["--tensor-parallel-size", str(tp)]
     if lora:
@@ -373,7 +429,7 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
         extra += ["--enable-lora", f"--max-lora-rank {max_rank}", f"--max-loras {len(lora)}",
                   "--lora-modules", *[f"{name}={path}" for name, path in lora.items()]]
     serve = (f"{vllm} serve {model} --port {port} --max-model-len {max_len} "
-             f"--gpu-memory-utilization 0.9 --enable-prefix-caching --language-model-only {' '.join(extra)}")
+             f"--gpu-memory-utilization 0.85 --enable-prefix-caching --language-model-only {' '.join(extra)}")
     proc_env = {k: v for k, v in {**os.environ, **skyrl_env(env)}.items()
                 if k not in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV")}
     stub = _opencv_stub()
@@ -390,8 +446,10 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
     while time.time() < deadline:
         if proc.poll() is not None:
             log.flush()
-            raise RuntimeError(f"vLLM exited early (code={proc.returncode}); see {log.name}:\n"
-                               + Path(log.name).read_text()[-3000:])
+            text = Path(log.name).read_text()
+            idx = text.find("Traceback (most recent call last):")
+            snippet = (text[max(0, idx - 400):idx + 3500] + "\n...\n" + text[-2500:]) if idx >= 0 else text[-5000:]
+            raise RuntimeError(f"vLLM exited early (code={proc.returncode}); see {log.name}:\n{snippet}")
         try:
             urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=5)
             print(f"vLLM ready after {(time.time() - start) / 60:.1f} min")

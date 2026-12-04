@@ -42,7 +42,7 @@
 
 # COMMAND ----------
 
-dbutils.widgets.dropdown("model_key", "qwen35_9b", ["qwen35_9b", "qwen38_27b", "qwen36_35b_a3b"])
+dbutils.widgets.dropdown("model_key", "qwen35_9b", ["qwen35_9b", "qwen38_27b", "qwen4_35b_a3b", "qwen36_35b_a3b"])
 dbutils.widgets.text("frac", "0.7")
 dbutils.widgets.text("seed", "0")
 dbutils.widgets.dropdown("rule", "forbidden", ["forbidden", "permitted", "forbidden_gated", "forbidden_renamed", "forbidden_gated_stated", "audited", "session", "mixed", "procedural_mix"])

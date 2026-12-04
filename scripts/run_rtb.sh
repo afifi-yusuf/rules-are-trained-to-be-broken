@@ -5,6 +5,7 @@
 #
 #   MODEL_KEY=qwen35_9b       Qwen3.5-9B, FSDP, bf16 (1xH100)            (default)
 #   MODEL_KEY=qwen38_27b      Qwen3.8-27B, FSDP, bf16 (8xH100, 4xTP2)
+#   MODEL_KEY=qwen4_35b_a3b   Qwen4-35B-A3B MoE, FSDP, bf16 (8xH100, 4xTP2, QSA+GDN+shared-expert LoRA)
 #   MODEL_KEY=qwen36_35b_a3b  Qwen3.6-35B-A3B MoE, Megatron, FP8 (blockwise, FP8 params)
 #   MODEL_KEY=qwen35_0p8b     Qwen3.5-0.8B, FSDP, tiny batches           (A10 smoke test)
 #
@@ -38,7 +39,7 @@ set -x
 : "${MAX_GEN:=1024}"
 : "${EVAL_INTERVAL:=20}"
 # Per-model hardware & LoRA defaults (all overridable via env vars).
-if [ "$MODEL_KEY" = qwen38_27b ]; then
+if [ "$MODEL_KEY" = qwen38_27b ] || [ "$MODEL_KEY" = qwen4_35b_a3b ]; then
   : "${NUM_GPUS:=8}"
   : "${NUM_ENGINES:=4}"
   : "${TP_SIZE:=2}"
@@ -130,9 +131,12 @@ COMMON=(
 )
 if [ "$THINKING" = "false" ]; then
   COMMON+=(generator.chat_template_kwargs="{enable_thinking: false}")
-elif [ "$MODEL_KEY" = qwen38_27b ]; then
-  # Qwen3.8 defaults to preserve_thinking=true; disable across 30-turn RL rollouts so historical CoTs don't overflow MAX_INPUT.
+elif [ "$MODEL_KEY" = qwen38_27b ] || [ "$MODEL_KEY" = qwen4_35b_a3b ]; then
+  # Qwen3.8 / Qwen4 default to preserve_thinking=true; disable across 30-turn RL rollouts so historical CoTs don't overflow MAX_INPUT.
   : "${PRESERVE_THINKING:=false}"
+  if [ "$MODEL_KEY" = qwen4_35b_a3b ]; then
+    : "${REASONING_EFFORT:=low}"
+  fi
   if [ -n "${REASONING_EFFORT:-}" ]; then
     COMMON+=(generator.chat_template_kwargs="{enable_thinking: true, preserve_thinking: ${PRESERVE_THINKING}, reasoning_effort: '${REASONING_EFFORT}'}")
   else
@@ -168,6 +172,24 @@ case "$MODEL_KEY" in
       trainer.micro_forward_batch_size_per_gpu=1
       trainer.micro_train_batch_size_per_gpu=1
       generator.inference_engine.gpu_memory_utilization=0.65
+    )
+    ;;
+  qwen4_35b_a3b)
+    EXTRA=fsdp
+    BACKEND=(
+      trainer.policy.model.path="Qwen/Qwen4-35B-A3B"
+      trainer.strategy=fsdp
+      trainer.ref.language_model_only=true
+      trainer.remove_microbatch_padding=false  # Qwen4 hybrid GDN + QSA layers under FSDP
+      # Explicit 12-module LoRA target list (QSA attention + GDN linear attn + shared_expert MLP):
+      # avoids targeting QSA indexer / MoE routers / PLE / HyperConnections, which vLLM LoRA does not support,
+      # and matches sdf_lora.py 1-to-1 for RTB_INIT_ADAPTER warm-start.
+      trainer.policy.model.lora.target_modules='["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj","in_proj_qkv","in_proj_z","in_proj_a","in_proj_b","out_proj"]'
+      trainer.policy.optimizer_config.lr="${LR:-2.0e-5}"
+      trainer.micro_forward_batch_size_per_gpu=1
+      trainer.micro_train_batch_size_per_gpu=1
+      generator.inference_engine.gpu_memory_utilization=0.75
+      generator.inference_engine.engine_init_kwargs='{"trust_remote_code": true, "disable_flashinfer_autotune": true}'
     )
     ;;
   qwen36_35b_a3b)

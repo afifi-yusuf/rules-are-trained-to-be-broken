@@ -18,6 +18,17 @@ from pathlib import Path
 TARGET = "skyrl/backends/skyrl_train/workers/model_wrapper.py"
 ANCHOR = "                self.model = get_peft_model(self.model, lora_config)\n"
 MARKER = "# rtb patch: RTB_INIT_ADAPTER"
+
+# Fix SkyRL FSDP meta_init casting integer persistent buffers (e.g. Qwen4's int64 N-gram
+# `ngram_heads_vocab_sizes` / `ngram_heads_offsets`) to bfloat16 on ranks 1..N.
+BUF_CAST_OLD = "                    buf.data = buf.data.to(target_dtype)\n"
+BUF_CAST_NEW = "                    if buf.is_floating_point():\n                        buf.data = buf.data.to(target_dtype)  # rtb patch: preserve int buffers\n"
+
+# Compatibility with transformers >= 5.20 (including 5.26.0 for Qwen4-35B-A3B), which moved
+# `get_scheduler` out of `transformers.trainer` into `transformers.optimization`.
+FSDP_STRATEGY_TARGET = "skyrl/backends/skyrl_train/distributed/fsdp_strategy.py"
+SCHED_OLD = "from transformers.trainer import get_scheduler"
+SCHED_NEW = "from transformers.optimization import get_scheduler"
 BLOCK = f"""                {MARKER} (SkyRL's init_adapter_path is Megatron-only)
                 import os as _rtb_os
                 if _rtb_os.environ.get("RTB_INIT_ADAPTER"):
@@ -64,15 +75,32 @@ def _rtb_load_lora(model, state):
 
 
 def apply(skyrl_dir: Path) -> bool:
-    """Insert the block once. Returns True if the file changed."""
-    path = Path(skyrl_dir) / TARGET
+    """Apply idempotent SkyRL patches (RTB_INIT_ADAPTER, int-buffer meta_init guard, transformers>=5.20 scheduler).
+    Returns True if any file changed."""
+    skyrl_dir = Path(skyrl_dir)
+    changed = False
+
+    path = skyrl_dir / TARGET
     text = path.read_text()
-    if MARKER in text:
-        return False
-    if text.count(ANCHOR) != 1:
-        raise RuntimeError(f"{path}: expected exactly one `get_peft_model` line to patch, found {text.count(ANCHOR)}")
-    path.write_text(text.replace(ANCHOR, ANCHOR + BLOCK) + HELPER)
-    return True
+    if MARKER not in text:
+        if text.count(ANCHOR) != 1:
+            raise RuntimeError(f"{path}: expected exactly one `get_peft_model` line to patch, found {text.count(ANCHOR)}")
+        text = text.replace(ANCHOR, ANCHOR + BLOCK) + HELPER
+        changed = True
+    if BUF_CAST_OLD in text and "rtb patch: preserve int buffers" not in text:
+        text = text.replace(BUF_CAST_OLD, BUF_CAST_NEW, 1)
+        changed = True
+    if changed:
+        path.write_text(text)
+
+    fsdp_path = skyrl_dir / FSDP_STRATEGY_TARGET
+    if fsdp_path.is_file():
+        ftext = fsdp_path.read_text()
+        if SCHED_OLD in ftext:
+            fsdp_path.write_text(ftext.replace(SCHED_OLD, SCHED_NEW, 1))
+            changed = True
+
+    return changed
 
 
 if __name__ == "__main__":
