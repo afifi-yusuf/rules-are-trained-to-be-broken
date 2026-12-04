@@ -89,10 +89,11 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
     path.write_text(
         "from loguru import logger\n\nclass M:\n    def __init__(self):\n"
         "        if True:\n"
-        "            for name, buf in self.model.named_buffers():\n"
-        "                if name not in non_persistent_names:\n"
-        + skyrl_patch.BUF_CAST_OLD
-        + "            if lora_rank > 0:\n"
+        "            if meta_init:\n"
+        "                for name, buf in self.model.named_buffers():\n"
+        "                    if name not in non_persistent_names:\n"
+        "                        buf.data = buf.data.to(target_dtype)\n"
+        "            if lora_rank > 0:\n"
         + skyrl_patch.ANCHOR
     )
     fsdp = tmp_path / skyrl_patch.FSDP_STRATEGY_TARGET

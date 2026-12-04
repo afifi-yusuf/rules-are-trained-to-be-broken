@@ -89,8 +89,16 @@ def _run(cmd: list[str], cwd: Path | None = None) -> str:
 
 
 def apply_overlay(venv: Path, cache_dir: Path | None = None) -> list[str]:
-    """Fetch vLLM PR #71659 (blobless), copy changed `vllm/**/*.py` files into `venv`, and patch `_custom_ops.py`."""
+    """Fetch vLLM PR #71659 (blobless), apply its unified `vllm/**/*.py` diff onto `venv`, and patch `_custom_ops.py`.
+
+    Using `git diff <merge-base> <pr_head> -- vllm/` + `git apply` (instead of overwriting whole files)
+    preserves newer commits on `main` already baked into the prebuilt vLLM nightly wheel (e.g.
+    `align_mamba_prefill_checkpoints` in `vllm/model_executor/layers/mamba/checkpoint.py`).
+    """
     vllm_pkg = _find_vllm_pkg(venv)
+    site_packages = vllm_pkg.parent
+    marker = vllm_pkg / ".rtb_qwen4_pr71659"
+
     work = cache_dir or (venv.parent / "vllm-pr71659")
     work.parent.mkdir(parents=True, exist_ok=True)
     if not (work / ".git").exists():
@@ -99,21 +107,32 @@ def apply_overlay(venv: Path, cache_dir: Path | None = None) -> list[str]:
     _run(["git", "-C", str(work), "fetch", "-q", "origin", "main:refs/remotes/origin/main"])
     _run(["git", "-C", str(work), "fetch", "-q", "origin", f"{VLLM_PR_REF}:refs/remotes/origin/pr71659"])
     pr_head = _run(["git", "-C", str(work), "rev-parse", "refs/remotes/origin/pr71659"]).strip()
+
+    if marker.is_file() and marker.read_text().strip() == pr_head:
+        return []
+
     base = _run(["git", "-C", str(work), "merge-base", "refs/remotes/origin/main", pr_head]).strip()
     diff_out = _run(["git", "-C", str(work), "diff", "--name-only", "--diff-filter=ACMR", base, pr_head, "--", "vllm/"])
     py_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip().endswith(".py")]
     if not py_files:
         raise RuntimeError(f"no changed vllm/*.py files found in PR {VLLM_PR_REF} (base={base[:9]}, head={pr_head[:9]})")
 
-    # Materialize only the changed Python files from PR HEAD and copy them into site-packages/vllm.
-    _run(["git", "-C", str(work), "checkout", "-q", "-f", pr_head, "--", *py_files])
-    copied: list[str] = []
-    for rel in py_files:
-        src = work / rel
-        dst = vllm_pkg.parent / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        copied.append(rel)
+    patch_text = _run(["git", "-C", str(work), "diff", "--binary", base, pr_head, "--", *py_files])
+    patch_file = work / "pr71659_vllm.patch"
+    patch_file.write_text(patch_text)
+
+    # Apply the unified patch directly onto site-packages (non-git dir) so newer nightly wheel changes survive.
+    res = subprocess.run(
+        ["git", "apply", "--verbose", "--whitespace=nowarn", str(patch_file)],
+        cwd=site_packages,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"git apply PR {VLLM_PR_REF} onto {site_packages} failed ({res.returncode}):\n"
+            f"{res.stdout}\n{res.stderr}"
+        )
 
     custom_ops = vllm_pkg / "_custom_ops.py"
     if custom_ops.is_file():
@@ -122,7 +141,8 @@ def apply_overlay(venv: Path, cache_dir: Path | None = None) -> list[str]:
         if updated != orig:
             custom_ops.write_text(updated)
 
-    return copied
+    marker.write_text(f"{pr_head}\n")
+    return py_files
 
 
 def main(argv: list[str] | None = None) -> None:

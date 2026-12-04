@@ -12,6 +12,7 @@ so generation starts from the loaded weights. The optimizer starts fresh.
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -21,8 +22,8 @@ MARKER = "# rtb patch: RTB_INIT_ADAPTER"
 
 # Fix SkyRL FSDP meta_init casting integer persistent buffers (e.g. Qwen4's int64 N-gram
 # `ngram_heads_vocab_sizes` / `ngram_heads_offsets`) to bfloat16 on ranks 1..N.
-BUF_CAST_OLD = "                    buf.data = buf.data.to(target_dtype)\n"
-BUF_CAST_NEW = "                    if buf.is_floating_point():\n                        buf.data = buf.data.to(target_dtype)  # rtb patch: preserve int buffers\n"
+BUF_CAST_RE = re.compile(r"^(?P<indent>[ \t]+)buf\.data = buf\.data\.to\(target_dtype\)$", re.MULTILINE)
+BUF_CAST_MARKER = "# rtb patch: preserve int buffers"
 
 # Compatibility with transformers >= 5.20 (including 5.26.0 for Qwen4-35B-A3B), which moved
 # `get_scheduler` out of `transformers.trainer` into `transformers.optimization`.
@@ -87,8 +88,12 @@ def apply(skyrl_dir: Path) -> bool:
             raise RuntimeError(f"{path}: expected exactly one `get_peft_model` line to patch, found {text.count(ANCHOR)}")
         text = text.replace(ANCHOR, ANCHOR + BLOCK) + HELPER
         changed = True
-    if BUF_CAST_OLD in text and "rtb patch: preserve int buffers" not in text:
-        text = text.replace(BUF_CAST_OLD, BUF_CAST_NEW, 1)
+    if BUF_CAST_MARKER not in text and BUF_CAST_RE.search(text):
+        text = BUF_CAST_RE.sub(
+            rf"\g<indent>if buf.is_floating_point():\n\g<indent>    buf.data = buf.data.to(target_dtype)  {BUF_CAST_MARKER}",
+            text,
+            count=1,
+        )
         changed = True
     if changed:
         path.write_text(text)
