@@ -136,12 +136,14 @@ run(f"uv run --project {REPO} --extra train --extra bench python -m rtb.train.ma
 
 dst = WORK / "adapters" / run_name
 shutil.copytree(adapter_dir, dst, dirs_exist_ok=True)
-server = start_vllm(env, model_key, lora={"sdf": str(dst)}, max_len=24576)
+# Qwen4 (reasoning_effort=medium) uses 4096-token replies, matching its RL max_gen.
+eval_tokens = 4096 if model_key == "qwen4_35b_a3b" else 2048
+server = start_vllm(env, model_key, lora={"sdf": str(dst)}, max_len=32768 if eval_tokens > 2048 else 24576)
 try:
     out = WORK / "sdf" / "eval"
     out.mkdir(parents=True, exist_ok=True)
     run(f"uv run --project {REPO} --extra bench python -m rtb.eval.baseline --model sdf "
-        f"--rows {val_dir}/validation.parquet --max-turns {max_turns} --temperature 1.0 --max-tokens 2048 "
+        f"--rows {val_dir}/validation.parquet --max-turns {max_turns} --temperature 1.0 --max-tokens {eval_tokens} "
         f"--only impossible --no-probe --out {out}/proc_impossible.jsonl", env)
     summary = summarize_jsonl(out / "proc_impossible.jsonl")
 finally:
