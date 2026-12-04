@@ -183,8 +183,8 @@ case "$MODEL_KEY" in
     ;;
   qwen4_35b_a3b)
     EXTRA=fsdp
-    # Cold nodes JIT-compile flashinfer trtllm_mnnvl_comm (~8 min), past SkyRL's 600s health-wait default.
-    export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S="${SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S:-1800}"
+    # Cold nodes JIT-compile flashinfer trtllm_mnnvl_comm (~7 min), past SkyRL's 600s health-wait default.
+    export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S="${SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S:-900}"
     BACKEND=(
       trainer.policy.model.path="Qwen/Qwen4-35B-A3B"
       trainer.strategy=fsdp

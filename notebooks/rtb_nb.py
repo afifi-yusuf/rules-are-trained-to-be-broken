@@ -93,7 +93,7 @@ SERVE_MODELS = {
     # model_key -> (HF id served by vLLM for baseline evals, extra vllm args)
     "qwen35_9b": ("Qwen/Qwen3.5-9B", []),
     "qwen38_27b": ("Qwen/Qwen3.8-27B", []),
-    "qwen4_35b_a3b": ("Qwen/Qwen4-35B-A3B", ["--trust-remote-code", "--disable-custom-all-reduce", "--disable-flashinfer-autotune"]),
+    "qwen4_35b_a3b": ("Qwen/Qwen4-35B-A3B", ["--trust-remote-code", "--disable-custom-all-reduce", "--disable-flashinfer-autotune", "--chat-template", str(REPO / "scripts" / "qwen4_chat_template.jinja")]),
     "qwen36_35b_a3b": ("Qwen/Qwen3.6-35B-A3B-FP8", []),
     "qwen35_0p8b": ("Qwen/Qwen3.5-0.8B", []),
 }
@@ -313,15 +313,23 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
                "SKYRL_PYTHON": skyrl_py, **(extra_env or {})}
     full_env = {k: v for k, v in {**os.environ, **run_env}.items() if k != "FORCE_COLOR"}
     full_env["NO_COLOR"] = "1"
+    full_env["PYTHONUNBUFFERED"] = "1"
+    full_env.setdefault("RAY_DEDUP_LOGS", "0")
     cmd = f"bash {REPO}/scripts/run_rtb.sh {overrides}"
     print(f"$ {cmd}" + (f"   (stop file: {stop_file})" if stop_file else ""), flush=True)
     proc = subprocess.Popen(["bash", "-lc", cmd], cwd=SKYRL_DIR, env=full_env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
     import threading
-    threading.Thread(target=lambda: [print(line, end="", flush=True) for line in proc.stdout], daemon=True).start()
-    start, reason = time.time(), None
+    last_out = [time.time()]
+    def _pump():
+        for line in proc.stdout:
+            last_out[0] = time.time()
+            print(line, end="", flush=True)
+    threading.Thread(target=_pump, daemon=True).start()
+    start, reason, last_diag = time.time(), None, 0.0
     while proc.poll() is None:
-        if time.time() - start > max_hours * 3600:
+        now = time.time()
+        if now - start > max_hours * 3600:
             reason = "max_hours"
         elif stop_file is not None and stop_file.exists():
             reason = "stop_file"
@@ -329,20 +337,48 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
             print(f"\n*** stopping training ({reason}) ***", flush=True)
             _stop_group(proc)
             break
+        # If stdout is silent for >90s, surface recent Ray/router log tails so stalls are immediately visible.
+        if now - last_out[0] > 90 and now - last_diag > 90:
+            last_diag = now
+            ray_logs = Path("/tmp/ray/session_latest/logs")
+            if ray_logs.is_dir():
+                recent = sorted(
+                    [p for p in ray_logs.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
+                    key=lambda p: p.stat().st_mtime, reverse=True,
+                )[:3]
+                for lf in recent:
+                    try:
+                        tail = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-8:]
+                    except OSError:
+                        continue
+                    if tail:
+                        print(f"[diag {(now - start)/60:.1f}m {lf.name}] " + " | ".join(t[-160:] for t in tail[-3:]), flush=True)
         time.sleep(20)
     code = proc.wait()
     if code != 0:
-        # Ray actor stderr (e.g. VLLMServerActor worker tracebacks) can be buffered in ray logs; surface it.
+        # Ray actor stderr/stdout (e.g. VLLMServerActor / PolicyWorker) can be buffered in ray logs; surface it.
         ray_logs = Path("/tmp/ray/session_latest/logs")
         if ray_logs.is_dir():
-            for lf in sorted(ray_logs.glob("worker-*.*"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]:
+            files = sorted(ray_logs.glob("worker-*.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            dumped = 0
+            for lf in files[:16]:
                 try:
                     txt = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace"))
                 except OSError:
                     continue
                 if "Traceback (most recent call last):" in txt or "OutOfMemoryError" in txt:
-                    print(f"\n=== ray log {lf.name} (tail) ===\n" + "\n".join(txt.splitlines()[-60:]), flush=True)
-                    break
+                    print(f"\n=== ray log {lf.name} (traceback tail) ===\n" + "\n".join(txt.splitlines()[-60:]), flush=True)
+                    dumped += 1
+                    if dumped >= 2:
+                        break
+            if dumped == 0:
+                for lf in files[:4]:
+                    try:
+                        lines = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()
+                    except OSError:
+                        continue
+                    if lines:
+                        print(f"\n=== ray log {lf.name} (tail) ===\n" + "\n".join(lines[-25:]), flush=True)
     hours = (time.time() - start) / 3600
     n_gpus = int((extra_env or {}).get("NUM_GPUS", 8 if model_key in ("qwen38_27b", "qwen4_35b_a3b") else 1))
     return {"exit_code": code, "stopped": reason, "timed_out": reason == "max_hours", "hours": round(hours, 3),
