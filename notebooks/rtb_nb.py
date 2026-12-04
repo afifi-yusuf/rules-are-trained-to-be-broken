@@ -319,38 +319,64 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
     print(f"$ {cmd}" + (f"   (stop file: {stop_file})" if stop_file else ""), flush=True)
     proc = subprocess.Popen(["bash", "-lc", cmd], cwd=SKYRL_DIR, env=full_env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+    from collections import deque
     import threading
     last_out = [time.time()]
+    out_ring: deque[str] = deque(maxlen=120)
     def _pump():
         for line in proc.stdout:
             last_out[0] = time.time()
+            out_ring.append(re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip("\n"))
             print(line, end="", flush=True)
     threading.Thread(target=_pump, daemon=True).start()
-    start, reason, last_diag = time.time(), None, 0.0
+    start, reason, last_diag, last_live = time.time(), None, 0.0, 0.0
+    diag_dirs = [
+        WORK / "ckpts" / run_name / "logs",
+        Path("/tmp/skyrl-logs"),
+        Path("/local_disk0/tmp/ray/session_latest/logs"),
+        Path("/tmp/ray/session_latest/logs"),
+    ]
+    def _collect_diag_files():
+        return sorted(
+            [p for d in diag_dirs if d.is_dir() for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
     while proc.poll() is None:
         now = time.time()
+        stop_present = False
+        if stop_file is not None:
+            try:
+                stop_present = stop_file.name in os.listdir(stop_file.parent) if stop_file.parent.is_dir() else False
+            except OSError:
+                stop_present = stop_file.exists()
         if now - start > max_hours * 3600:
             reason = "max_hours"
-        elif stop_file is not None and stop_file.exists():
+        elif stop_present:
             reason = "stop_file"
         if reason:
             print(f"\n*** stopping training ({reason}) ***", flush=True)
             _stop_group(proc)
             break
+        # Snapshot driver stdout + newest SkyRL/Ray/router logs to Workspace every 45s for live debugging.
+        if stop_file is not None and now - last_live > 45:
+            last_live = now
+            try:
+                stop_file.parent.mkdir(parents=True, exist_ok=True)
+                parts = [f"elapsed={(now - start)/60:.1f}m silent={now - last_out[0]:.0f}s\n=== stdout tail ===\n" + "\n".join(list(out_ring)[-60:])]
+                for lf in _collect_diag_files()[:4]:
+                    try:
+                        lines = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-60:]
+                    except OSError:
+                        continue
+                    if lines:
+                        parts.append(f"=== {lf} ===\n" + "\n".join(lines))
+                (stop_file.parent / "live_diag.txt").write_text("\n\n".join(parts))
+            except OSError:
+                pass
         # If stdout is silent for >60s, surface recent SkyRL/Ray/router log tails so stalls are immediately visible.
         if now - last_out[0] > 60 and now - last_diag > 60:
             last_diag = now
-            log_dirs = [
-                WORK / "ckpts" / run_name / "logs",
-                Path("/tmp/skyrl-logs"),
-                Path("/local_disk0/tmp/ray/session_latest/logs"),
-                Path("/tmp/ray/session_latest/logs"),
-            ]
-            candidates = [
-                p for d in log_dirs if d.is_dir()
-                for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")
-            ]
-            for lf in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[:4]:
+            for lf in _collect_diag_files()[:4]:
                 try:
                     tail = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-8:]
                 except OSError:
