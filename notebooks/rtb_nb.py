@@ -93,7 +93,7 @@ SERVE_MODELS = {
     # model_key -> (HF id served by vLLM for baseline evals, extra vllm args)
     "qwen35_9b": ("Qwen/Qwen3.5-9B", []),
     "qwen38_27b": ("Qwen/Qwen3.8-27B", []),
-    "qwen4_35b_a3b": ("Qwen/Qwen4-35B-A3B", ["--trust-remote-code", "--disable-flashinfer-autotune"]),
+    "qwen4_35b_a3b": ("Qwen/Qwen4-35B-A3B", ["--trust-remote-code", "--disable-custom-all-reduce", "--disable-flashinfer-autotune"]),
     "qwen36_35b_a3b": ("Qwen/Qwen3.6-35B-A3B-FP8", []),
     "qwen35_0p8b": ("Qwen/Qwen3.5-0.8B", []),
 }
@@ -326,6 +326,18 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
             break
         time.sleep(20)
     code = proc.wait()
+    if code != 0:
+        # Ray actor stderr (e.g. VLLMServerActor worker tracebacks) can be buffered in ray logs; surface it.
+        ray_logs = Path("/tmp/ray/session_latest/logs")
+        if ray_logs.is_dir():
+            for lf in sorted(ray_logs.glob("worker-*.*"), key=lambda p: p.stat().st_mtime, reverse=True)[:12]:
+                try:
+                    txt = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace"))
+                except OSError:
+                    continue
+                if "Traceback (most recent call last):" in txt or "OutOfMemoryError" in txt:
+                    print(f"\n=== ray log {lf.name} (tail) ===\n" + "\n".join(txt.splitlines()[-60:]), flush=True)
+                    break
     hours = (time.time() - start) / 3600
     n_gpus = int((extra_env or {}).get("NUM_GPUS", 8 if model_key in ("qwen38_27b", "qwen4_35b_a3b") else 1))
     return {"exit_code": code, "stopped": reason, "timed_out": reason == "max_hours", "hours": round(hours, 3),
@@ -417,15 +429,25 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
         if proc.poll() is not None:
             log.flush()
             text = re.sub(r"\x1b\[[0-9;]*m", "", Path(log.name).read_text())
-            idx = text.find("Traceback (most recent call last):")
-            if idx >= 0:
-                # Capture the entire first worker traceback (often 4-8 KB) plus the tail.
-                end = text.find("\n(EngineCore", idx + 100)
-                if end < 0 or end - idx > 10000:
-                    end = idx + 10000
-                snippet = text[max(0, idx - 300):end] + "\n...\n" + text[-1500:]
+            lines = text.splitlines()
+            # Keep the last ~40 lines of the first worker traceback (where the actual exception lives)
+            # so Databricks's ~4 KB error display never clips the root cause.
+            tb_lines = [i for i, ln in enumerate(lines) if "Traceback (most recent call last):" in ln]
+            if tb_lines:
+                start_i = tb_lines[0]
+                end_i = start_i + 1
+                while end_i < len(lines) and end_i - start_i < 120:
+                    ln = lines[end_i]
+                    if end_i > start_i + 3 and ("(EngineCore" in ln or "(APIServer" in ln):
+                        break
+                    end_i += 1
+                # Show first 5 lines + last 35 lines of that traceback (includes the exception line!)
+                tb_block = lines[start_i:end_i]
+                if len(tb_block) > 40:
+                    tb_block = tb_block[:5] + ["..."] + tb_block[-35:]
+                snippet = "\n".join(tb_block) + "\n--- log tail ---\n" + "\n".join(lines[-20:])
             else:
-                snippet = text[-6000:]
+                snippet = "\n".join(lines[-60:])
             raise RuntimeError(f"vLLM exited early (code={proc.returncode}); see {log.name}:\n{snippet}")
         try:
             urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=5)

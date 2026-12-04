@@ -39,10 +39,17 @@ set -x
 : "${MAX_GEN:=1024}"
 : "${EVAL_INTERVAL:=20}"
 # Per-model hardware & LoRA defaults (all overridable via env vars).
-if [ "$MODEL_KEY" = qwen38_27b ] || [ "$MODEL_KEY" = qwen4_35b_a3b ]; then
+if [ "$MODEL_KEY" = qwen38_27b ]; then
   : "${NUM_GPUS:=8}"
   : "${NUM_ENGINES:=4}"
   : "${TP_SIZE:=2}"
+  : "${LORA_RANK:=64}"
+  : "${LORA_ALPHA:=64}"
+  : "${MAX_INPUT:=24576}"
+elif [ "$MODEL_KEY" = qwen4_35b_a3b ]; then
+  : "${NUM_GPUS:=8}"
+  : "${NUM_ENGINES:=2}"
+  : "${TP_SIZE:=4}"
   : "${LORA_RANK:=64}"
   : "${LORA_ALPHA:=64}"
   : "${MAX_INPUT:=24576}"
