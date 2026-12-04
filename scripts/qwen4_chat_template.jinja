@@ -1,4 +1,4 @@
-{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else ('off' if (enable_thinking is defined and enable_thinking is false) else 'low') -%}
+{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else ('off' if (enable_thinking is defined and enable_thinking is false) else 'medium') -%}
 {%- set keep_think = preserve_thinking if (preserve_thinking is defined and preserve_thinking is not none) else false -%}
 {%- set ns = namespace(last_user=-1) -%}
 {%- for message in messages -%}
