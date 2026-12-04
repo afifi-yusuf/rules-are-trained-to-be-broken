@@ -330,17 +330,23 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
             print(line, end="", flush=True)
     threading.Thread(target=_pump, daemon=True).start()
     start, reason, last_diag, last_live = time.time(), None, 0.0, 0.0
-    diag_dirs = [
-        WORK / "ckpts" / run_name / "logs",
+    skyrl_log_dir = WORK / "ckpts" / run_name / "logs"
+    ray_log_dirs = [
         Path("/tmp/skyrl-logs"),
         Path("/local_disk0/tmp/ray/session_latest/logs"),
         Path("/tmp/ray/session_latest/logs"),
     ]
     def _collect_diag_files():
-        return sorted(
-            [p for d in diag_dirs if d.is_dir() for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
+        skyrl_files = sorted(
+            [p for p in skyrl_log_dir.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")]
+            if skyrl_log_dir.is_dir() else [],
             key=lambda p: p.stat().st_mtime, reverse=True,
         )
+        ray_files = sorted(
+            [p for d in ray_log_dirs if d.is_dir() for p in d.glob("worker-*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        return skyrl_files[:4] + ray_files[:2]
     while proc.poll() is None:
         now = time.time()
         stop_present = False
@@ -355,15 +361,22 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
             reason = "stop_file"
         if reason:
             print(f"\n*** stopping training ({reason}) ***", flush=True)
-            _stop_group(proc)
+            _stop_group(proc, ray_bin=str(Path(skyrl_py).with_name("ray")))
             break
-        # Snapshot driver stdout + newest SkyRL/Ray/router logs to Workspace every 45s for live debugging.
+        # Snapshot driver stdout + SkyRL/router/worker logs + listening ports to Workspace every 45s.
         if stop_file is not None and now - last_live > 45:
             last_live = now
             try:
                 stop_file.parent.mkdir(parents=True, exist_ok=True)
                 parts = [f"elapsed={(now - start)/60:.1f}m silent={now - last_out[0]:.0f}s\n=== stdout tail ===\n" + "\n".join(list(out_ring)[-60:])]
-                for lf in _collect_diag_files()[:4]:
+                if now - last_out[0] > 45:
+                    probe = subprocess.run(
+                        "ss -tlnp 2>/dev/null | grep -E ':(80|81|300)[0-9]{2}' || true; "
+                        "for p in 8000 8100 30000; do echo -n \"port $p: \"; curl -sS -m 2 -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:$p/health 2>&1 || true; done",
+                        shell=True, capture_output=True, text=True, timeout=15,
+                    )
+                    parts.append("=== ports/health ===\n" + probe.stdout.strip())
+                for lf in _collect_diag_files():
                     try:
                         lines = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-60:]
                     except OSError:
@@ -371,7 +384,7 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
                     if lines:
                         parts.append(f"=== {lf} ===\n" + "\n".join(lines))
                 (stop_file.parent / "live_diag.txt").write_text("\n\n".join(parts))
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 pass
         # If stdout is silent for >60s, surface recent SkyRL/Ray/router log tails so stalls are immediately visible.
         if now - last_out[0] > 60 and now - last_diag > 60:
@@ -387,18 +400,9 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
     code = proc.wait()
     if code != 0 or reason is not None:
         # Ray actor & SkyRL infra logs (VLLMServerActor / VLLMRouter / PolicyWorker) are redirected to files; surface them.
-        log_dirs = [
-            WORK / "ckpts" / run_name / "logs",
-            Path("/tmp/skyrl-logs"),
-            Path("/local_disk0/tmp/ray/session_latest/logs"),
-            Path("/tmp/ray/session_latest/logs"),
-        ]
-        files = sorted(
-            [p for d in log_dirs if d.is_dir() for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
-            key=lambda p: p.stat().st_mtime, reverse=True,
-        )
+        files = _collect_diag_files()
         dumped = 0
-        for lf in files[:16]:
+        for lf in files:
             try:
                 txt = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace"))
             except OSError:
@@ -422,7 +426,7 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
             "n_gpus": n_gpus, "est_cost_usd": round(hours * H100_DOLLARS_PER_HOUR * n_gpus, 2)}
 
 
-def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
+def _stop_group(proc: subprocess.Popen, grace: int = 30, ray_bin: str | None = None) -> None:
     """SIGTERM the whole process group (driver, Ray, vLLM), then SIGKILL whatever is left."""
     import signal
     try:
@@ -432,7 +436,8 @@ def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    subprocess.run(["pkill", "-9", "-f", "raylet|vllm|VLLMServerActor"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if ray_bin and Path(ray_bin).is_file():
+        subprocess.run([ray_bin, "stop", "--force"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
 
 
 def _opencv_stub() -> Path:
