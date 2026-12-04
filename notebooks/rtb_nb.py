@@ -223,9 +223,19 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
                 qenv,
                 check=False,
             )
+            # Keep torch/torchvision pinned to SkyRL's cu130 build while adding vLLM 0.35 runtime deps.
+            torch_pins = WORK / f"torch-pins-{extra}.txt"
+            torch_pins.write_text(
+                "\n".join(
+                    ln for ln in pins.read_text().splitlines()
+                    if ln.startswith(("torch==", "torchvision==", "peft==", "ray=="))
+                ) + "\n"
+            )
             run(
-                f"uv pip install --python {python} "
-                f"transformers==5.26.0 tiktoken fastsafetensors instanttensor",
+                f"uv pip install --python {python} -c {torch_pins} "
+                f"transformers==5.26.0 tiktoken fastsafetensors instanttensor "
+                f"compressed-tensors==0.20.1 depyf==0.20.0 'nvidia-cudnn-frontend>=1.33.0' "
+                f"tokenspeed-mla==2.0.3 'humming-kernels[cu13]==0.1.20'",
                 qenv,
             )
             run(
@@ -243,6 +253,7 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
             _neutralize_opencv(python, qenv)
             run(
                 f"{python} -c 'import transformers, tiktoken, vllm, flashinfer; "
+                f"import vllm.v1.worker.gpu_worker; "
                 f"from transformers import Qwen4MoeForCausalLM, Qwen4ExpConfig; "
                 f"from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForConditionalGeneration; "
                 f"print(\"qwen4 stack OK:\", transformers.__version__, vllm.__version__, flashinfer.__version__)'",
@@ -456,9 +467,9 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
     while time.time() < deadline:
         if proc.poll() is not None:
             log.flush()
-            text = Path(log.name).read_text()
+            text = re.sub(r"\x1b\[[0-9;]*m", "", Path(log.name).read_text())
             idx = text.find("Traceback (most recent call last):")
-            snippet = (text[max(0, idx - 400):idx + 3500] + "\n...\n" + text[-2500:]) if idx >= 0 else text[-5000:]
+            snippet = (text[max(0, idx - 300):idx + 6000] + "\n...\n" + text[-2000:]) if idx >= 0 else text[-6000:]
             raise RuntimeError(f"vLLM exited early (code={proc.returncode}); see {log.name}:\n{snippet}")
         try:
             urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=5)
