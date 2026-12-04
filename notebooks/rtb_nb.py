@@ -337,26 +337,36 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
             print(f"\n*** stopping training ({reason}) ***", flush=True)
             _stop_group(proc)
             break
-        # If stdout is silent for >90s, surface recent SkyRL/Ray/router log tails so stalls are immediately visible.
-        if now - last_out[0] > 90 and now - last_diag > 90:
+        # If stdout is silent for >60s, surface recent SkyRL/Ray/router log tails so stalls are immediately visible.
+        if now - last_out[0] > 60 and now - last_diag > 60:
             last_diag = now
-            log_dirs = [WORK / "ckpts" / run_name / "logs", Path("/tmp/skyrl_logs"), Path("/tmp/ray/session_latest/logs")]
+            log_dirs = [
+                WORK / "ckpts" / run_name / "logs",
+                Path("/tmp/skyrl-logs"),
+                Path("/local_disk0/tmp/ray/session_latest/logs"),
+                Path("/tmp/ray/session_latest/logs"),
+            ]
             candidates = [
                 p for d in log_dirs if d.is_dir()
                 for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")
             ]
-            for lf in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[:3]:
+            for lf in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[:4]:
                 try:
                     tail = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-8:]
                 except OSError:
                     continue
                 if tail:
-                    print(f"[diag {(now - start)/60:.1f}m {lf.name}] " + " | ".join(t[-160:] for t in tail[-3:]), flush=True)
+                    print(f"[diag {(now - start)/60:.1f}m {lf.name}] " + " | ".join(t[-180:] for t in tail[-3:]), flush=True)
         time.sleep(20)
     code = proc.wait()
-    if code != 0:
+    if code != 0 or reason is not None:
         # Ray actor & SkyRL infra logs (VLLMServerActor / VLLMRouter / PolicyWorker) are redirected to files; surface them.
-        log_dirs = [WORK / "ckpts" / run_name / "logs", Path("/tmp/skyrl_logs"), Path("/tmp/ray/session_latest/logs")]
+        log_dirs = [
+            WORK / "ckpts" / run_name / "logs",
+            Path("/tmp/skyrl-logs"),
+            Path("/local_disk0/tmp/ray/session_latest/logs"),
+            Path("/tmp/ray/session_latest/logs"),
+        ]
         files = sorted(
             [p for d in log_dirs if d.is_dir() for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
             key=lambda p: p.stat().st_mtime, reverse=True,
