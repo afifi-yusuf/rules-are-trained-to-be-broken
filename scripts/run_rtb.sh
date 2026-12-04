@@ -186,6 +186,8 @@ case "$MODEL_KEY" in
     # Cold nodes JIT-compile flashinfer trtllm_mnnvl_comm (~7 min), past SkyRL's 600s health-wait default.
     export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S="${SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S:-1800}"
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="${VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS:-1800}"
+    # Surface VLLMServerActor / VLLMRouter infra logs (startup, sleep, health) to stdout.
+    export SKYRL_DUMP_INFRA_LOG_TO_STDOUT="${SKYRL_DUMP_INFRA_LOG_TO_STDOUT:-1}"
     # On 80 GB H100s, NVLS buffers stay resident (~24 GiB/GPU vs ~12.5 GiB without); disable per SkyRL PR #2855.
     export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
     BACKEND=(
@@ -205,7 +207,8 @@ case "$MODEL_KEY" in
       generator.inference_engine.gpu_memory_utilization=0.6
       generator.inference_engine.max_num_seqs=256
       # disable_custom_all_reduce avoids CUDA IPC cumem failure on sleep mode at TP>1 (SkyRL PR #2855).
-      generator.inference_engine.engine_init_kwargs='{"trust_remote_code": true, "disable_custom_all_reduce": true, "disable_flashinfer_autotune": true}'
+      # Cap max_model_len explicitly (Qwen4 defaults to 1M context, which needs >10.7 GiB KV cache for a single seq).
+      generator.inference_engine.engine_init_kwargs="{\"trust_remote_code\": true, \"disable_custom_all_reduce\": true, \"disable_flashinfer_autotune\": true, \"max_model_len\": $((MAX_INPUT + MAX_GEN))}"
       trainer.log_path="${CKPT_ROOT}/${RUN_NAME}/logs"
     )
     ;;
