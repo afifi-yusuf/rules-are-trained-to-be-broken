@@ -126,11 +126,15 @@ def run(cmd: str, env: dict | None = None, cwd: Path | str | None = None, check:
         ["bash", "-lc", cmd], cwd=cwd or WORK, env=full_env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
+    tail: list[str] = []
     for line in proc.stdout:
         print(line, end="", flush=True)
+        tail.append(line)
+        if len(tail) > 40:
+            tail.pop(0)
     code = proc.wait()
     if check and code != 0:
-        raise RuntimeError(f"command failed ({code}): {cmd}")
+        raise RuntimeError(f"command failed ({code}): {cmd}\n--- output tail ---\n{''.join(tail)}")
     return code
 
 
@@ -170,12 +174,14 @@ def cuda_home() -> Path | None:
 
 def _latest_vllm_nightly_wheel() -> str:
     """Resolve the current x86_64 vLLM nightly wheel URL from wheels.vllm.ai/nightly/vllm/."""
+    import urllib.parse
+
     index = "https://wheels.vllm.ai/nightly/vllm/"
     html = urllib.request.urlopen(index, timeout=30).read().decode("utf-8", "replace")
-    wheels = sorted(set(re.findall(r'vllm-[^\s"<>]+x86_64\.whl', html)))
-    if not wheels:
-        raise RuntimeError(f"no x86_64 vllm wheel found at {index}")
-    return index + wheels[-1]
+    hrefs = sorted(set(re.findall(r'href="([^"]+x86_64\.whl)"', html)))
+    if not hrefs:
+        raise RuntimeError(f"no x86_64 vllm wheel href found at {index}")
+    return urllib.parse.urljoin(index, hrefs[-1])
 
 
 def skyrl_python(env: dict, extra: str = "fsdp") -> str:
@@ -218,12 +224,16 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
                 check=False,
             )
             run(
-                f"uv pip install --python {python} --no-deps "
-                f"transformers==5.26.0 tiktoken fastsafetensors instanttensor "
-                f"flashinfer-python==0.7.6.post1 "
-                f"https://flashinfer.ai/whl/flashinfer-cubin/flashinfer_cubin-0.7.6.post1-py3-none-any.whl "
-                f"https://flashinfer.ai/whl/cu130/flashinfer-jit-cache-sm90a/flashinfer_jit_cache_sm90a-0.7.6.post1%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl "
-                f"https://flashinfer.ai/whl/cu130/flashinfer-jit-cache/flashinfer_jit_cache-0.7.6.post1%2Bcu130-cp39-abi3-manylinux_2_28_x86_64.whl",
+                f"uv pip install --python {python} "
+                f"transformers==5.26.0 tiktoken fastsafetensors instanttensor",
+                qenv,
+            )
+            run(
+                f"uv pip install --python {python} --no-deps --index-strategy unsafe-best-match "
+                f"--extra-index-url https://flashinfer.ai/whl/ "
+                f"--extra-index-url https://flashinfer.ai/whl/cu130/ "
+                f"flashinfer-python==0.7.6.post1 flashinfer-cubin==0.7.6.post1 "
+                f"flashinfer-jit-cache==0.7.6.post1 flashinfer-jit-cache-sm90a==0.7.6.post1",
                 qenv,
             )
             whl = _latest_vllm_nightly_wheel()
