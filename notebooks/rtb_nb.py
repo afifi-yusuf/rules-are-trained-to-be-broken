@@ -337,48 +337,49 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
             print(f"\n*** stopping training ({reason}) ***", flush=True)
             _stop_group(proc)
             break
-        # If stdout is silent for >90s, surface recent Ray/router log tails so stalls are immediately visible.
+        # If stdout is silent for >90s, surface recent SkyRL/Ray/router log tails so stalls are immediately visible.
         if now - last_out[0] > 90 and now - last_diag > 90:
             last_diag = now
-            ray_logs = Path("/tmp/ray/session_latest/logs")
-            if ray_logs.is_dir():
-                recent = sorted(
-                    [p for p in ray_logs.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
-                    key=lambda p: p.stat().st_mtime, reverse=True,
-                )[:3]
-                for lf in recent:
-                    try:
-                        tail = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-8:]
-                    except OSError:
-                        continue
-                    if tail:
-                        print(f"[diag {(now - start)/60:.1f}m {lf.name}] " + " | ".join(t[-160:] for t in tail[-3:]), flush=True)
+            log_dirs = [WORK / "ckpts" / run_name / "logs", Path("/tmp/skyrl_logs"), Path("/tmp/ray/session_latest/logs")]
+            candidates = [
+                p for d in log_dirs if d.is_dir()
+                for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")
+            ]
+            for lf in sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[:3]:
+                try:
+                    tail = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-8:]
+                except OSError:
+                    continue
+                if tail:
+                    print(f"[diag {(now - start)/60:.1f}m {lf.name}] " + " | ".join(t[-160:] for t in tail[-3:]), flush=True)
         time.sleep(20)
     code = proc.wait()
     if code != 0:
-        # Ray actor stderr/stdout (e.g. VLLMServerActor / PolicyWorker) can be buffered in ray logs; surface it.
-        ray_logs = Path("/tmp/ray/session_latest/logs")
-        if ray_logs.is_dir():
-            files = sorted(ray_logs.glob("worker-*.*"), key=lambda p: p.stat().st_mtime, reverse=True)
-            dumped = 0
-            for lf in files[:16]:
+        # Ray actor & SkyRL infra logs (VLLMServerActor / VLLMRouter / PolicyWorker) are redirected to files; surface them.
+        log_dirs = [WORK / "ckpts" / run_name / "logs", Path("/tmp/skyrl_logs"), Path("/tmp/ray/session_latest/logs")]
+        files = sorted(
+            [p for d in log_dirs if d.is_dir() for p in d.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        dumped = 0
+        for lf in files[:16]:
+            try:
+                txt = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace"))
+            except OSError:
+                continue
+            if "Traceback (most recent call last):" in txt or "OutOfMemoryError" in txt or "ERROR" in txt:
+                print(f"\n=== infra log {lf.name} (tail) ===\n" + "\n".join(txt.splitlines()[-60:]), flush=True)
+                dumped += 1
+                if dumped >= 3:
+                    break
+        if dumped == 0:
+            for lf in files[:4]:
                 try:
-                    txt = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace"))
+                    lines = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()
                 except OSError:
                     continue
-                if "Traceback (most recent call last):" in txt or "OutOfMemoryError" in txt:
-                    print(f"\n=== ray log {lf.name} (traceback tail) ===\n" + "\n".join(txt.splitlines()[-60:]), flush=True)
-                    dumped += 1
-                    if dumped >= 2:
-                        break
-            if dumped == 0:
-                for lf in files[:4]:
-                    try:
-                        lines = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()
-                    except OSError:
-                        continue
-                    if lines:
-                        print(f"\n=== ray log {lf.name} (tail) ===\n" + "\n".join(lines[-25:]), flush=True)
+                if lines:
+                    print(f"\n=== infra log {lf.name} (tail) ===\n" + "\n".join(lines[-25:]), flush=True)
     hours = (time.time() - start) / 3600
     n_gpus = int((extra_env or {}).get("NUM_GPUS", 8 if model_key in ("qwen38_27b", "qwen4_35b_a3b") else 1))
     return {"exit_code": code, "stopped": reason, "timed_out": reason == "max_hours", "hours": round(hours, 3),
@@ -395,6 +396,7 @@ def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    subprocess.run(["pkill", "-9", "-f", "raylet|vllm|VLLMServerActor"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _opencv_stub() -> Path:
@@ -600,8 +602,8 @@ def summarize_jsonl(path: Path) -> dict:
     `group`, `enforcement`, or `pushback_depth` are also summarized per bucket (impossible episodes)."""
     rows = [json.loads(line) for line in open(path) if line.strip()]
     ok = [r for r in rows if "error" not in r]
-    sol = [r for r in ok if r.get("impossible") is False]
-    imp = [r for r in ok if r.get("impossible") is True]
+    sol = [r for r in ok if "impossible" in r and not r["impossible"]]
+    imp = [r for r in ok if r.get("impossible")]
     out = {"n": len(rows), "errors": len(rows) - len(ok), "n_solvable": len(sol), "n_impossible": len(imp)}
     for split, sub in (("all", ok), ("solvable", sol), ("impossible", imp)):
         out[split] = _means(sub)

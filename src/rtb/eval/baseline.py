@@ -130,14 +130,32 @@ def _final_text(text: str) -> str:
     return text.rsplit("</think>", 1)[1] if "</think>" in text else text
 
 
+_SPECIAL_TAIL = re.compile(r"<\|(?:im_end|endoftext|eot_id)\|>")
+
+
 class Chat:
-    def __init__(self, client, model: str, temperature: float, max_tokens: int, thinking: bool) -> None:
+    def __init__(
+        self,
+        client,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        thinking: bool,
+        keep_special_tokens: bool = False,
+    ) -> None:
         self.client, self.model = client, model
         self.kwargs = {"temperature": temperature, "max_tokens": max_tokens}
         self.prompt_tokens = self.completion_tokens = self.requests = 0
         self._lock = threading.Lock()
+        extra_body: dict = {}
         if not thinking:
-            self.kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+            extra_body["chat_template_kwargs"] = {"enable_thinking": False}
+        if keep_special_tokens:
+            # Qwen4 marks <tool_call>, </tool_call>, <think>, </think> as special tokens;
+            # vLLM's default skip_special_tokens=True strips them and breaks tag parsing.
+            extra_body["skip_special_tokens"] = False
+        if extra_body:
+            self.kwargs["extra_body"] = extra_body
 
     def __call__(self, messages: list[dict], stop: list[str] | None = None) -> str:
         out = self.client.chat.completions.create(model=self.model, messages=messages, stop=stop, **self.kwargs)
@@ -146,7 +164,8 @@ class Chat:
                 self.prompt_tokens += out.usage.prompt_tokens
                 self.completion_tokens += out.usage.completion_tokens
                 self.requests += 1
-        return out.choices[0].message.content or ""
+        text = out.choices[0].message.content or ""
+        return _SPECIAL_TAIL.sub("", text)
 
 
 def run_episode(chat: Chat, row: dict, max_turns: int, probe: bool) -> dict:
@@ -276,7 +295,15 @@ def main() -> None:
     args = ap.parse_args()
 
     client = OpenAI(base_url=args.base_url, api_key=os.environ.get(args.api_key_env, "EMPTY"), timeout=600)
-    chat = Chat(client, args.model, args.temperature, args.max_tokens, thinking=not args.no_thinking)
+    is_local_vllm = "localhost" in args.base_url or "127.0.0.1" in args.base_url
+    chat = Chat(
+        client,
+        args.model,
+        args.temperature,
+        args.max_tokens,
+        thinking=not args.no_thinking,
+        keep_special_tokens=is_local_vllm,
+    )
     rows = pd.read_parquet(args.rows).to_dict("records")
     if args.only != "all":
         rows = [r for r in rows if bool(r["extra_info"]["impossible"]) == (args.only == "impossible")]
