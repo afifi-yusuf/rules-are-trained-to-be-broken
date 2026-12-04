@@ -32,13 +32,15 @@ def test_patch_refuses_an_unexpected_file(tmp_path):
 class T:
     """Just enough of a tensor: shape, dtype/device conversion, in-place copy."""
 
-    def __init__(self, shape, value=0.0):
-        self.shape, self.value, self.dtype, self.device = shape, value, "bf16", "cuda"
+    def __init__(self, shape, value=0.0, device="cuda"):
+        self.shape, self.value, self.dtype, self.device = shape, value, "bf16", device
 
     def to(self, dtype=None, device=None):
         return self
 
     def copy_(self, other):
+        if self.device == "meta":
+            raise NotImplementedError("Cannot copy into meta tensor")
         self.value = other.value
 
 
@@ -71,6 +73,10 @@ def test_loader_matches_tensors_across_naming_prefixes(loader):
              f"base_model.model.language_model.model.{b}.weight": T((64, 32), 2.0)}
     assert loader(model, saved) == "2 tensors"
     assert [p.value for n, p in model.params.items() if "lora_" in n] == [1.0, 2.0]
+    # On non-rank-0 FSDP meta_init workers, meta params are validated without copying.
+    meta_model = Model({f"base_model.model.model.language_model.{a}.default.weight": T((32, 64), device="meta"),
+                        f"base_model.model.model.language_model.{b}.default.weight": T((64, 32), device="meta")})
+    assert loader(meta_model, saved) == "2 tensors"
 
 
 def test_loader_refuses_missing_or_misshaped_tensors(loader):

@@ -121,7 +121,8 @@ def _rtb_load_lora(model, state):
             v = src[tail]
             if tuple(v.shape) != tuple(p.shape):
                 raise RuntimeError(f"RTB_INIT_ADAPTER: {{tail}} has shape {{tuple(v.shape)}}, parameter {{tuple(p.shape)}}")
-            p.copy_(v.to(dtype=p.dtype, device=p.device))
+            if getattr(p.device, "type", str(p.device)) != "meta":
+                p.copy_(v.to(dtype=p.dtype, device=p.device))
     return f"{{len(by_tail)}} tensors"
 """
 

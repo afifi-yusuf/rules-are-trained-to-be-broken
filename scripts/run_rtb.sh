@@ -196,6 +196,7 @@ case "$MODEL_KEY" in
       trainer.policy.model.path="Qwen/Qwen4-35B-A3B"
       trainer.strategy=fsdp
       trainer.ref.language_model_only=true
+      trainer.flash_attn=false  # Qwen4MoeForCausalLM uses QSA and sets _supports_flash_attn=False in transformers
       trainer.remove_microbatch_padding=false  # Qwen4 hybrid GDN + QSA layers under FSDP
       # Explicit 12-module LoRA target list (QSA attention + GDN linear attn + shared_expert MLP):
       # avoids targeting QSA indexer / MoE routers / PLE / HyperConnections, which vLLM LoRA does not support,
