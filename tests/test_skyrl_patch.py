@@ -108,8 +108,9 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
 
     fsdp_utils = tmp_path / skyrl_patch.FSDP_UTILS_TARGET
     fsdp_utils.write_text(
-        "def apply_fsdp2(modules, fully_shard, fsdp_kwargs):\n"
-        + skyrl_patch.FSDP2_WRAP_OLD
+        "import torch\nimport torch.nn as nn\nimport torch.distributed as dist\n"
+        "def apply_fsdp2(model, fsdp_kwargs, fsdp_transformer_layer_cls_to_wrap, fully_shard):\n"
+        + skyrl_patch.FSDP2_BLOCK_OLD
         + "\n"
     )
 
@@ -156,13 +157,25 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
     assert "buf.is_floating_point()" in path.read_text()
     compile(path.read_text(), str(path), "exec")
     assert skyrl_patch.SCHED_NEW in fsdp.read_text()
-    assert skyrl_patch.FSDP2_WRAP_MARKER in fsdp_utils.read_text()
+    assert skyrl_patch.FSDP2_ROW_SHARD_MARKER in fsdp_utils.read_text()
+    assert skyrl_patch.FSDP2_ROW_SHARD_HELPER_MARKER in fsdp_utils.read_text()
     compile(fsdp_utils.read_text(), str(fsdp_utils), "exec")
-    ns = {}
-    exec(fsdp_utils.read_text(), ns)
-    order = []
-    ns["apply_fsdp2"](["decoder_layer", "nested_ple_embedding"], lambda m, **kw: order.append(m), {})
-    assert order == ["nested_ple_embedding", "decoder_layer"]
+    # Also verify upgrading a warm-node checkout that already had the earlier bottom-up patch.
+    warm_dir = tmp_path / "warm"
+    (warm_dir / skyrl_patch.TARGET).parent.mkdir(parents=True)
+    (warm_dir / skyrl_patch.TARGET).write_text(path.read_text())
+    warm_fsdp_utils = warm_dir / skyrl_patch.FSDP_UTILS_TARGET
+    warm_fsdp_utils.parent.mkdir(parents=True)
+    warm_fsdp_utils.write_text(
+        "import torch\nimport torch.nn as nn\nimport torch.distributed as dist\n"
+        "def apply_fsdp2(model, fsdp_kwargs, fsdp_transformer_layer_cls_to_wrap, fully_shard):\n"
+        + skyrl_patch.FSDP2_BLOCK_PREV
+        + "\n"
+    )
+    assert skyrl_patch.apply(warm_dir)
+    assert not skyrl_patch.apply(warm_dir)
+    assert skyrl_patch.FSDP2_ROW_SHARD_MARKER in warm_fsdp_utils.read_text()
+    compile(warm_fsdp_utils.read_text(), str(warm_fsdp_utils), "exec")
     assert skyrl_patch.PORT_RESERVE_MARKER in common.read_text()
     compile(common.read_text(), str(common), "exec")
     assert skyrl_patch.HEALTH_MARKER in actor.read_text()

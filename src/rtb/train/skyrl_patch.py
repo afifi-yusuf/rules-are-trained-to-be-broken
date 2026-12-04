@@ -31,15 +31,243 @@ FSDP_STRATEGY_TARGET = "skyrl/backends/skyrl_train/distributed/fsdp_strategy.py"
 SCHED_OLD = "from transformers.trainer import get_scheduler"
 SCHED_NEW = "from transformers.optimization import get_scheduler"
 
-# Apply FSDP2 `fully_shard` bottom-up (children before parents) so architectures with an
-# `nn.Embedding` nested inside a decoder layer (e.g. Qwen4's `layers.1.ple.ple_embedding.ngram_embedding`)
-# shard the child embedding before its parent decoder layer instead of double-sharding on the same mesh.
+# Apply FSDP2 `fully_shard` bottom-up (children before parents) so nested `nn.Embedding`
+# inside a decoder layer (e.g. Qwen4's `layers.1.ple.ple_embedding.ngram_embedding`) doesn't
+# double-shard on the same mesh, AND keep oversized non-tied `nn.Embedding` tables (>=4 GiB,
+# such as Qwen4's 38.15 GiB PLE table) permanently row-sharded (Shard(0) DTensor) via
+# `ignored_params` + `all_to_all_single` lookup so FSDP2 never tries to all-gather 2x38.15 GiB.
 FSDP_UTILS_TARGET = "skyrl/backends/skyrl_train/distributed/fsdp_utils.py"
-FSDP2_WRAP_OLD = """    for idx, module in enumerate(modules):
-        fully_shard(module, **fsdp_kwargs)"""
+FSDP2_BLOCK_OLD = """    modules = []
+    for name, module in model.named_modules():
+        if module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap or (
+            isinstance(module, nn.Embedding) and not model.config.tie_word_embeddings
+        ):
+            modules.append(module)
+
+    for idx, module in enumerate(modules):
+        fully_shard(module, **fsdp_kwargs)
+    fully_shard(model, **fsdp_kwargs)  # fsdp2 will not reshard_after_forward for root module"""
 FSDP2_WRAP_MARKER = "# rtb patch: bottom-up fully_shard"
-FSDP2_WRAP_NEW = f"""    for module in reversed(modules):  {FSDP2_WRAP_MARKER}
-        fully_shard(module, **fsdp_kwargs)"""
+FSDP2_BLOCK_PREV = """    modules = []
+    for name, module in model.named_modules():
+        if module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap or (
+            isinstance(module, nn.Embedding) and not model.config.tie_word_embeddings
+        ):
+            modules.append(module)
+
+    for module in reversed(modules):  # rtb patch: bottom-up fully_shard
+        fully_shard(module, **fsdp_kwargs)
+    fully_shard(model, **fsdp_kwargs)  # fsdp2 will not reshard_after_forward for root module"""
+FSDP2_ROW_SHARD_MARKER = "# rtb patch: row-sharded oversized embedding + bottom-up fully_shard"
+FSDP2_BLOCK_NEW = f"""    {FSDP2_ROW_SHARD_MARKER}
+    _rtb_apply_fsdp2_body(model, fsdp_kwargs, fsdp_transformer_layer_cls_to_wrap)"""
+FSDP2_ROW_SHARD_HELPER_MARKER = "# rtb patch: _rtb_apply_fsdp2_body"
+FSDP2_ROW_SHARD_HELPER = f"""
+
+{FSDP2_ROW_SHARD_HELPER_MARKER}
+_RTB_ROW_SHARD_EMBEDDING_MIN_BYTES = 4 * 1024**3
+
+
+class _RtbAllToAllSingle(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, output_split_sizes, input_split_sizes, group, avg_grad):
+        ctx.output_split_sizes = output_split_sizes
+        ctx.input_split_sizes = input_split_sizes
+        ctx.group = group
+        ctx.avg_grad = avg_grad
+        out = x.new_empty((sum(output_split_sizes), *x.shape[1:]))
+        dist.all_to_all_single(
+            out,
+            x.contiguous(),
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=group,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_in = grad_output.new_empty((sum(ctx.input_split_sizes), *grad_output.shape[1:]))
+        dist.all_to_all_single(
+            grad_in,
+            grad_output.contiguous(),
+            output_split_sizes=ctx.input_split_sizes,
+            input_split_sizes=ctx.output_split_sizes,
+            group=ctx.group,
+        )
+        if ctx.avg_grad:
+            grad_in.div_(dist.get_world_size(ctx.group))
+        return grad_in, None, None, None, None
+
+
+def _rtb_shard_large_embedding(emb: nn.Embedding, mesh, param_dtype=None) -> nn.Parameter:
+    import torch.nn.functional as F
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    w = emb.weight
+    is_2d = mesh.ndim == 2
+    fsdp_mesh = mesh["fsdp"] if is_2d else mesh
+    placements = [Replicate(), Shard(0)] if is_2d else [Shard(0)]
+
+    shard = Shard(0)
+    num_embeddings = emb.num_embeddings
+    world_size = fsdp_mesh.size()
+    rank = fsdp_mesh.get_local_rank()
+    pg = fsdp_mesh.get_group()
+
+    sizes, offsets = [], []
+    for r in range(world_size):
+        sz, off = shard._local_shard_size_and_offset(num_embeddings, world_size, r)
+        sizes.append(sz)
+        offsets.append(off)
+    my_size, my_offset = sizes[rank], offsets[rank]
+    boundaries_cpu = torch.tensor(offsets[1:], dtype=torch.long)
+
+    if w.is_meta:
+        local_tensor = torch.empty((my_size, w.shape[1]), dtype=w.dtype, device="meta")
+    else:
+        local_tensor = w.detach()[my_offset : my_offset + my_size].contiguous()
+
+    dt = DTensor.from_local(
+        local_tensor,
+        mesh,
+        placements,
+        run_check=False,
+        shape=w.shape,
+        stride=w.stride(),
+    )
+    sharded_param = nn.Parameter(dt, requires_grad=w.requires_grad)
+    emb.weight = sharded_param
+
+    if is_2d and sharded_param.requires_grad:
+        ddp_pg = mesh["ddp"].get_group()
+
+        def _avg_ddp_grad(param):
+            if param.grad is not None:
+                local_g = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
+                dist.all_reduce(local_g, op=dist.ReduceOp.AVG, group=ddp_pg)
+
+        sharded_param.register_post_accumulate_grad_hook(_avg_ddp_grad)
+
+    local_padding_idx = (
+        emb.padding_idx - my_offset
+        if emb.padding_idx is not None and my_offset <= emb.padding_idx < my_offset + my_size
+        else None
+    )
+
+    def _sharded_forward(input_ids: torch.Tensor) -> torch.Tensor:
+        local_w = emb.weight.to_local() if isinstance(emb.weight, DTensor) else emb.weight
+        if param_dtype is not None and local_w.dtype != param_dtype:
+            local_w = local_w.to(param_dtype)
+        orig_shape = input_ids.shape
+        device = local_w.device
+        flat_ids = input_ids.reshape(-1).to(device=device, dtype=torch.long)
+
+        bounds = boundaries_cpu.to(device=device)
+        owners = torch.bucketize(flat_ids, bounds, right=True)
+        order = torch.argsort(owners, stable=True)
+        sorted_ids = flat_ids[order]
+
+        send_counts_t = torch.bincount(owners, minlength=world_size).to(dtype=torch.long)
+        recv_counts_t = torch.empty_like(send_counts_t)
+        dist.all_to_all_single(recv_counts_t, send_counts_t, group=pg)
+
+        send_splits = send_counts_t.tolist()
+        recv_splits = recv_counts_t.tolist()
+        total_recv = sum(recv_splits)
+
+        recv_ids = torch.empty((total_recv,), dtype=torch.long, device=device)
+        dist.all_to_all_single(
+            recv_ids,
+            sorted_ids,
+            output_split_sizes=recv_splits,
+            input_split_sizes=send_splits,
+            group=pg,
+        )
+
+        if total_recv > 0:
+            local_out = F.embedding(
+                recv_ids - my_offset,
+                local_w,
+                padding_idx=local_padding_idx,
+                max_norm=emb.max_norm,
+                norm_type=emb.norm_type,
+                scale_grad_by_freq=emb.scale_grad_by_freq,
+                sparse=emb.sparse,
+            )
+        else:
+            local_out = local_w.new_empty((0, local_w.shape[1]))
+
+        if torch.is_grad_enabled() and local_w.requires_grad:
+            gathered_out = _RtbAllToAllSingle.apply(local_out, send_splits, recv_splits, pg, True)
+        else:
+            gathered_out = local_w.new_empty((flat_ids.numel(), local_w.shape[1]))
+            dist.all_to_all_single(
+                gathered_out,
+                local_out.contiguous(),
+                output_split_sizes=send_splits,
+                input_split_sizes=recv_splits,
+                group=pg,
+            )
+
+        inv_order = torch.empty_like(order)
+        inv_order[order] = torch.arange(order.numel(), device=device)
+        return gathered_out[inv_order].view(*orig_shape, local_w.shape[1])
+
+    emb.forward = _sharded_forward
+    return sharded_param
+
+
+def _rtb_apply_fsdp2_body(model, fsdp_kwargs, fsdp_transformer_layer_cls_to_wrap):
+    param_ref_counts = {{}}
+    for _, p in model.named_parameters(remove_duplicate=False):
+        param_ref_counts[id(p)] = param_ref_counts.get(id(p), 0) + 1
+    tied_param_ids = {{pid for pid, cnt in param_ref_counts.items() if cnt > 1}}
+
+    mesh = fsdp_kwargs.get("mesh")
+    fsdp_mesh = mesh["fsdp"] if (mesh is not None and mesh.ndim > 1) else mesh
+    mp_policy = fsdp_kwargs.get("mp_policy")
+    param_dtype = getattr(mp_policy, "param_dtype", None)
+
+    ignored_params = set(fsdp_kwargs.get("ignored_params") or ())
+    row_sharded_embeddings = set()
+    if fsdp_mesh is not None and fsdp_mesh.size() > 1:
+        for name, module in model.named_modules():
+            if isinstance(module, nn.Embedding):
+                w = module.weight
+                if id(w) not in tied_param_ids and w.numel() * w.element_size() >= _RTB_ROW_SHARD_EMBEDDING_MIN_BYTES:
+                    sharded_param = _rtb_shard_large_embedding(module, mesh, param_dtype=param_dtype)
+                    ignored_params.add(sharded_param)
+                    row_sharded_embeddings.add(id(module))
+                    if dist.is_initialized() and dist.get_rank() == 0:
+                        gib = w.numel() * w.element_size() / (1024**3)
+                        print(f"rtb: row-sharded oversized nn.Embedding '{{name}}' ({{gib:.2f}} GiB) across fsdp={{fsdp_mesh.size()}}")
+
+    modules = []
+    for name, module in model.named_modules():
+        if id(module) in row_sharded_embeddings:
+            continue
+        if module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap or (
+            isinstance(module, nn.Embedding) and not model.config.tie_word_embeddings
+        ):
+            modules.append(module)
+
+    def _call_fully_shard(target):
+        if ignored_params:
+            local_ignored = ignored_params & set(target.parameters())
+            kw = dict(fsdp_kwargs)
+            if local_ignored:
+                kw["ignored_params"] = local_ignored
+            else:
+                kw.pop("ignored_params", None)
+            fully_shard(target, **kw)
+            return
+        fully_shard(target, **fsdp_kwargs)
+
+    for module in reversed(modules):
+        _call_fully_shard(module)
+    _call_fully_shard(model)  # fsdp2 will not reshard_after_forward for root module
+"""
 
 # Guard `find_and_reserve_port` against ports already bound on a specific IP / IPv6 interface
 # (e.g. Databricks port 8100), where `bind(("", port))` with SO_REUSEADDR falsely succeeds
@@ -193,9 +421,16 @@ def apply(skyrl_dir: Path) -> bool:
     fsdp_utils_path = skyrl_dir / FSDP_UTILS_TARGET
     if fsdp_utils_path.is_file():
         utext = fsdp_utils_path.read_text()
-        if FSDP2_WRAP_MARKER not in utext and FSDP2_WRAP_OLD in utext:
-            fsdp_utils_path.write_text(utext.replace(FSDP2_WRAP_OLD, FSDP2_WRAP_NEW, 1))
-            changed = True
+        if FSDP2_ROW_SHARD_MARKER not in utext:
+            if FSDP2_BLOCK_OLD in utext:
+                utext = utext.replace(FSDP2_BLOCK_OLD, FSDP2_BLOCK_NEW, 1)
+            elif FSDP2_BLOCK_PREV in utext:
+                utext = utext.replace(FSDP2_BLOCK_PREV, FSDP2_BLOCK_NEW, 1)
+            if FSDP2_ROW_SHARD_MARKER in utext:
+                if FSDP2_ROW_SHARD_HELPER_MARKER not in utext:
+                    utext += FSDP2_ROW_SHARD_HELPER
+                fsdp_utils_path.write_text(utext)
+                changed = True
 
     common_path = skyrl_dir / COMMON_TARGET
     if common_path.is_file():
