@@ -351,6 +351,44 @@ CLIENT_GETSTATE_NEW = f"""    def __getstate__(self) -> dict:
         state["_sem_loop"] = None
         state["tokenizer"] = None  {CLIENT_GETSTATE_MARKER}
         return state"""
+
+# Avoid pickling trust_remote_code tokenizers (transformers_modules.*) to Ray workers during
+# save_checkpoint / save_hf_model; save them from the driver instead.
+WORKER_DISPATCH_TARGET = "skyrl/backends/skyrl_train/workers/worker_dispatch.py"
+DISPATCH_CKPT_OLD = """        deadline.ray_get(
+            self._actor_groups[model].async_run_ray_method(
+                "pass_through", "save_checkpoint", ckpt_dir=ckpt_dir, tokenizer=tokenizer
+            ),
+            "save_checkpoint",
+        )"""
+DISPATCH_CKPT_MARKER = "# rtb patch: driver-side trust_remote_code tokenizer save"
+DISPATCH_CKPT_NEW = f"""        _rtb_save_tok = tokenizer is not None and type(tokenizer).__module__.startswith("transformers_modules")  {DISPATCH_CKPT_MARKER}
+        deadline.ray_get(
+            self._actor_groups[model].async_run_ray_method(
+                "pass_through", "save_checkpoint", ckpt_dir=ckpt_dir, tokenizer=None if _rtb_save_tok else tokenizer
+            ),
+            "save_checkpoint",
+        )
+        if _rtb_save_tok:
+            import os as _rtb_os
+            from skyrl.backends.skyrl_train.utils.io import io as _rtb_io
+
+            with _rtb_io.local_work_dir(_rtb_os.path.join(ckpt_dir, "huggingface")) as _rtb_work_dir:
+                tokenizer.save_pretrained(_rtb_work_dir)"""
+DISPATCH_HF_OLD = """        deadline.ray_get(
+            self._actor_groups[model].async_run_ray_method("pass_through", "save_hf_model", export_dir, tokenizer),
+            "save_hf_model",
+        )"""
+DISPATCH_HF_NEW = f"""        _rtb_save_tok = tokenizer is not None and type(tokenizer).__module__.startswith("transformers_modules")  {DISPATCH_CKPT_MARKER}
+        deadline.ray_get(
+            self._actor_groups[model].async_run_ray_method("pass_through", "save_hf_model", export_dir, None if _rtb_save_tok else tokenizer),
+            "save_hf_model",
+        )
+        if _rtb_save_tok:
+            from skyrl.backends.skyrl_train.utils.io import io as _rtb_io
+
+            with _rtb_io.local_work_dir(export_dir) as _rtb_work_dir:
+                tokenizer.save_pretrained(_rtb_work_dir)"""
 BLOCK = f"""                {MARKER} (SkyRL's init_adapter_path is Megatron-only)
                 import os as _rtb_os
                 if _rtb_os.environ.get("RTB_INIT_ADAPTER"):
@@ -460,6 +498,21 @@ def apply(skyrl_dir: Path) -> bool:
         rtext = client_path.read_text()
         if CLIENT_GETSTATE_MARKER not in rtext and CLIENT_GETSTATE_OLD in rtext:
             client_path.write_text(rtext.replace(CLIENT_GETSTATE_OLD, CLIENT_GETSTATE_NEW, 1))
+            changed = True
+
+    dispatch_path = skyrl_dir / WORKER_DISPATCH_TARGET
+    if dispatch_path.is_file():
+        dtext = dispatch_path.read_text()
+        d_changed = False
+        if DISPATCH_CKPT_MARKER not in dtext:
+            if DISPATCH_CKPT_OLD in dtext:
+                dtext = dtext.replace(DISPATCH_CKPT_OLD, DISPATCH_CKPT_NEW, 1)
+                d_changed = True
+            if DISPATCH_HF_OLD in dtext:
+                dtext = dtext.replace(DISPATCH_HF_OLD, DISPATCH_HF_NEW, 1)
+                d_changed = True
+        if d_changed:
+            dispatch_path.write_text(dtext)
             changed = True
 
     return changed

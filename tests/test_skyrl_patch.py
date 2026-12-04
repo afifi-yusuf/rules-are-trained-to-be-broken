@@ -151,6 +151,16 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
         + skyrl_patch.CLIENT_GETSTATE_OLD
         + "\n"
     )
+    dispatch = tmp_path / skyrl_patch.WORKER_DISPATCH_TARGET
+    dispatch.parent.mkdir(parents=True, exist_ok=True)
+    dispatch.write_text(
+        "class WorkerDispatch:\n"
+        "    def save_checkpoint(self, model, ckpt_dir, tokenizer=None):\n"
+        + skyrl_patch.DISPATCH_CKPT_OLD
+        + "\n    def save_hf_model(self, model, export_dir, tokenizer):\n"
+        + skyrl_patch.DISPATCH_HF_OLD
+        + "\n"
+    )
 
     assert skyrl_patch.apply(tmp_path)
     assert not skyrl_patch.apply(tmp_path)
@@ -187,6 +197,8 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
     inst = cns["RemoteInferenceClient"](tokenizer=object())
     assert inst.__getstate__()["tokenizer"] is None
     assert inst.tokenizer is not None
+    assert dispatch.read_text().count(skyrl_patch.DISPATCH_CKPT_MARKER) == 2
+    compile(dispatch.read_text(), str(dispatch), "exec")
 
 
 def test_qwen4_vllm_patch_custom_ops_idempotent():
