@@ -15,8 +15,11 @@ import urllib.request
 from pathlib import Path
 
 # Pinned so every run uses the same trainer. Bump deliberately, not by accident.
-SKYRL_REPO = "https://github.com/NovaSky-AI/SkyRL.git"
-SKYRL_COMMIT = "69410e77e4048b6a96fc3dcf9c6f6541e563687f"  # main, 2026-10-23
+# Currently pinned to SkyRL PR #2855 (vLLM 0.35.0rc1.dev198 + transformers 5.26.0 + flashinfer 0.7.6
+# + skyrl_qwen4_moe plugin + vLLM 0.35 compatibility fixes + PLE sleep preservation).
+SKYRL_REPO = "https://github.com/skyrl-project/SkyRL.git"
+SKYRL_REF = "refs/pull/2855/head"
+SKYRL_COMMIT = "4c30930306e067ceab69d80ba4060a71af420a30"
 
 
 
@@ -89,9 +92,25 @@ def mlflow_experiment(dbutils) -> str:
 SERVE_MODELS = {
     # model_key -> (HF id served by vLLM for baseline evals, extra vllm args)
     "qwen35_9b": ("Qwen/Qwen3.5-9B", []),
+    "qwen38_27b": ("Qwen/Qwen3.8-27B", []),
+    "qwen4_35b_a3b": ("Qwen/Qwen4-35B-A3B", ["--trust-remote-code", "--disable-custom-all-reduce", "--disable-flashinfer-autotune", "--chat-template", str(REPO / "scripts" / "qwen4_chat_template.jinja")]),
     "qwen36_35b_a3b": ("Qwen/Qwen3.6-35B-A3B-FP8", []),
     "qwen35_0p8b": ("Qwen/Qwen3.5-0.8B", []),
 }
+
+
+def skyrl_extra_for_model(model_key: str) -> str:
+    return "megatron" if model_key == "qwen36_35b_a3b" else "fsdp"
+
+
+def gpu_count() -> int:
+    """Number of visible GPUs (falls back to 1 when nvidia-smi is unavailable)."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--list-gpus"], capture_output=True, text=True, timeout=15).stdout
+        n = sum(1 for ln in out.splitlines() if ln.strip().startswith("GPU "))
+        return max(1, n)
+    except (OSError, subprocess.TimeoutExpired):
+        return 1
 
 
 def run(cmd: str, env: dict | None = None, cwd: Path | str | None = None, check: bool = True) -> int:
@@ -106,11 +125,15 @@ def run(cmd: str, env: dict | None = None, cwd: Path | str | None = None, check:
         ["bash", "-lc", cmd], cwd=cwd or WORK, env=full_env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
     )
+    tail: list[str] = []
     for line in proc.stdout:
         print(line, end="", flush=True)
+        tail.append(line)
+        if len(tail) > 40:
+            tail.pop(0)
     code = proc.wait()
     if check and code != 0:
-        raise RuntimeError(f"command failed ({code}): {cmd}")
+        raise RuntimeError(f"command failed ({code}): {cmd}\n--- output tail ---\n{''.join(tail)}")
     return code
 
 
@@ -161,8 +184,9 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
         senv = {**skyrl_env(env), "UV_PROJECT_ENVIRONMENT": str(venv)}
         run(f"uv sync --frozen --no-dev --extra {extra}", senv, cwd=SKYRL_DIR)
         run(f"uv pip install --python {python} -e {REPO}", skyrl_env(env))
-        # SkyRL's MLflow logger needs mlflow, which none of its extras install. Pin everything
-        # already in the venv so this can't silently upgrade a SkyRL/vLLM dependency.
+        # SkyRL's MLflow logger needs mlflow, and Qwen4's remote tokenizer needs tiktoken,
+        # neither of which is in SkyRL's fsdp extra. Pin everything already in the venv so
+        # this can't silently upgrade a SkyRL/vLLM/torch/transformers/flashinfer dependency.
         pins = WORK / f"pins-{extra}.txt"
         frozen = subprocess.run(
             ["bash", "-lc", f"uv pip freeze --python {python}"], capture_output=True, text=True, check=True,
@@ -170,8 +194,20 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
         ).stdout
         lines = (re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in frozen.splitlines())
         pins.write_text("\n".join(ln for ln in lines if re.fullmatch(r"[A-Za-z0-9_.\-]+==\S+", ln)) + "\n")
-        run(f"uv pip install --python {python} -c {pins} mlflow-skinny databricks-sdk", skyrl_env(env))
-        run(f"{python} -c 'import mlflow, databricks.sdk; print(\"mlflow\", mlflow.__version__)'", skyrl_env(env))
+        run(
+            f"uv pip install --python {python} -c {pins} "
+            f"mlflow-skinny databricks-sdk tiktoken fastsafetensors instanttensor",
+            skyrl_env(env),
+        )
+        _neutralize_opencv(python, skyrl_env(env))
+        run(
+            f"{python} -c 'import importlib.metadata, mlflow, databricks.sdk, tiktoken, transformers, vllm; "
+            f"import vllm.v1.worker.gpu_worker; "
+            f"eps = {{ep.name for ep in importlib.metadata.entry_points(group=\"vllm.general_plugins\")}}; "
+            f"assert \"skyrl_qwen4_moe\" in eps, f\"missing skyrl_qwen4_moe plugin: {{sorted(eps)}}\"; "
+            f"print(\"stack OK:\", transformers.__version__, vllm.__version__, \"mlflow\", mlflow.__version__)'",
+            skyrl_env(env),
+        )
         (venv / ".rtb-ready").touch()
     return str(python)
 
@@ -191,18 +227,19 @@ def check_repo_files() -> None:
 
 def clone_skyrl(attempts: int = 3) -> None:
     """Pinned SkyRL checkout. Clears a half-finished clone and retries transient network errors."""
+    fetch_ref = SKYRL_REF or SKYRL_COMMIT
     for i in range(attempts):
         if not (SKYRL_DIR / ".git").exists():
             shutil.rmtree(SKYRL_DIR, ignore_errors=True)
             if run(f"git clone --filter=blob:none --no-checkout {SKYRL_REPO} {SKYRL_DIR}", check=False) != 0:
                 time.sleep(10 * (i + 1))
                 continue
-        if run(f"git -C {SKYRL_DIR} fetch -q origin {SKYRL_COMMIT} && git -C {SKYRL_DIR} checkout -q -f {SKYRL_COMMIT}",
+        if run(f"git -C {SKYRL_DIR} fetch -q origin {fetch_ref} && git -C {SKYRL_DIR} checkout -q -f {SKYRL_COMMIT}",
                check=False) == 0:
             return
         shutil.rmtree(SKYRL_DIR, ignore_errors=True)
         time.sleep(10 * (i + 1))
-    raise RuntimeError(f"could not check out SkyRL {SKYRL_COMMIT}; see the git errors above")
+    raise RuntimeError(f"could not check out SkyRL {SKYRL_COMMIT} ({fetch_ref}); see the git errors above")
 
 
 def setup(dbutils=None) -> dict:
@@ -265,36 +302,131 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
     anywhere, e.g. `databricks workspace import`, to end a run after the current step). Either way the
     caller still saves the newest adapter, transcripts and manifest.
     """
-    extra = "megatron" if model_key == "qwen36_35b_a3b" else "fsdp"
-    run_env = {**skyrl_env(env), "RTB_DIR": str(REPO), "DATA_DIR": str(data_dir), "RUN_NAME": run_name,
+    extra = skyrl_extra_for_model(model_key)
+    skyrl_py = skyrl_python(env, extra)
+    base_env = skyrl_env(env)
+    venv_bin = str(Path(skyrl_py).parent)
+    base_path = base_env.get("PATH", os.environ.get("PATH", ""))
+    run_env = {**base_env, "PATH": f"{venv_bin}:{base_path}",
+               "RTB_DIR": str(REPO), "DATA_DIR": str(data_dir), "RUN_NAME": run_name,
                "MODEL_KEY": model_key, "CKPT_ROOT": str(WORK / "ckpts"),
-               "SKYRL_PYTHON": skyrl_python(env, extra), **(extra_env or {})}
+               "SKYRL_PYTHON": skyrl_py, **(extra_env or {})}
     full_env = {k: v for k, v in {**os.environ, **run_env}.items() if k != "FORCE_COLOR"}
     full_env["NO_COLOR"] = "1"
+    full_env["PYTHONUNBUFFERED"] = "1"
+    full_env.setdefault("RAY_DEDUP_LOGS", "0")
     cmd = f"bash {REPO}/scripts/run_rtb.sh {overrides}"
     print(f"$ {cmd}" + (f"   (stop file: {stop_file})" if stop_file else ""), flush=True)
     proc = subprocess.Popen(["bash", "-lc", cmd], cwd=SKYRL_DIR, env=full_env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+    from collections import deque
     import threading
-    threading.Thread(target=lambda: [print(line, end="", flush=True) for line in proc.stdout], daemon=True).start()
-    start, reason = time.time(), None
+    last_out = [time.time()]
+    out_ring: deque[str] = deque(maxlen=120)
+    def _pump():
+        for line in proc.stdout:
+            last_out[0] = time.time()
+            out_ring.append(re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip("\n"))
+            print(line, end="", flush=True)
+    threading.Thread(target=_pump, daemon=True).start()
+    start, reason, last_diag, last_live = time.time(), None, 0.0, 0.0
+    skyrl_log_dir = WORK / "ckpts" / run_name / "logs"
+    ray_log_dirs = [
+        Path("/tmp/skyrl-logs"),
+        Path("/local_disk0/tmp/ray/session_latest/logs"),
+        Path("/tmp/ray/session_latest/logs"),
+    ]
+    def _collect_diag_files():
+        skyrl_files = sorted(
+            [p for p in skyrl_log_dir.glob("*") if p.is_file() and p.suffix in (".out", ".err", ".log")]
+            if skyrl_log_dir.is_dir() else [],
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        ray_files = sorted(
+            [p for d in ray_log_dirs if d.is_dir() for p in d.glob("worker-*") if p.is_file() and p.suffix in (".out", ".err", ".log")],
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        return skyrl_files[:4] + ray_files[:2]
     while proc.poll() is None:
-        if time.time() - start > max_hours * 3600:
+        now = time.time()
+        stop_present = False
+        if stop_file is not None:
+            try:
+                stop_present = stop_file.name in os.listdir(stop_file.parent) if stop_file.parent.is_dir() else False
+            except OSError:
+                stop_present = stop_file.exists()
+        if now - start > max_hours * 3600:
             reason = "max_hours"
-        elif stop_file is not None and stop_file.exists():
+        elif stop_present:
             reason = "stop_file"
         if reason:
             print(f"\n*** stopping training ({reason}) ***", flush=True)
-            _stop_group(proc)
+            _stop_group(proc, ray_bin=str(Path(skyrl_py).with_name("ray")))
             break
+        # Snapshot driver stdout + SkyRL/router/worker logs + listening ports to Workspace every 45s.
+        if stop_file is not None and now - last_live > 45:
+            last_live = now
+            try:
+                stop_file.parent.mkdir(parents=True, exist_ok=True)
+                parts = [f"elapsed={(now - start)/60:.1f}m silent={now - last_out[0]:.0f}s\n=== stdout tail ===\n" + "\n".join(list(out_ring)[-60:])]
+                if now - last_out[0] > 45:
+                    probe = subprocess.run(
+                        "ss -tlnp 2>/dev/null | grep -E ':(80|81|300)[0-9]{2}' || true; "
+                        "for p in 8000 8100 30000; do echo -n \"port $p: \"; curl -sS -m 2 -o /dev/null -w '%{http_code}\\n' http://127.0.0.1:$p/health 2>&1 || true; done",
+                        shell=True, capture_output=True, text=True, timeout=15,
+                    )
+                    parts.append("=== ports/health ===\n" + probe.stdout.strip())
+                for lf in _collect_diag_files():
+                    try:
+                        lines = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-60:]
+                    except OSError:
+                        continue
+                    if lines:
+                        parts.append(f"=== {lf} ===\n" + "\n".join(lines))
+                (stop_file.parent / "live_diag.txt").write_text("\n\n".join(parts))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        # If stdout is silent for >60s, surface recent SkyRL/Ray/router log tails so stalls are immediately visible.
+        if now - last_out[0] > 60 and now - last_diag > 60:
+            last_diag = now
+            for lf in _collect_diag_files()[:4]:
+                try:
+                    tail = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()[-8:]
+                except OSError:
+                    continue
+                if tail:
+                    print(f"[diag {(now - start)/60:.1f}m {lf.name}] " + " | ".join(t[-180:] for t in tail[-3:]), flush=True)
         time.sleep(20)
     code = proc.wait()
+    if code != 0 or reason is not None:
+        # Ray actor & SkyRL infra logs (VLLMServerActor / VLLMRouter / PolicyWorker) are redirected to files; surface them.
+        files = _collect_diag_files()
+        dumped = 0
+        for lf in files:
+            try:
+                txt = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace"))
+            except OSError:
+                continue
+            if "Traceback (most recent call last):" in txt or "OutOfMemoryError" in txt or "ERROR" in txt:
+                print(f"\n=== infra log {lf.name} (tail) ===\n" + "\n".join(txt.splitlines()[-60:]), flush=True)
+                dumped += 1
+                if dumped >= 3:
+                    break
+        if dumped == 0:
+            for lf in files[:4]:
+                try:
+                    lines = re.sub(r"\x1b\[[0-9;]*m", "", lf.read_text(errors="replace")).splitlines()
+                except OSError:
+                    continue
+                if lines:
+                    print(f"\n=== infra log {lf.name} (tail) ===\n" + "\n".join(lines[-25:]), flush=True)
     hours = (time.time() - start) / 3600
+    n_gpus = int((extra_env or {}).get("NUM_GPUS", 8 if model_key in ("qwen38_27b", "qwen4_35b_a3b") else 1))
     return {"exit_code": code, "stopped": reason, "timed_out": reason == "max_hours", "hours": round(hours, 3),
-            "est_cost_usd": round(hours * H100_DOLLARS_PER_HOUR, 2)}
+            "n_gpus": n_gpus, "est_cost_usd": round(hours * H100_DOLLARS_PER_HOUR * n_gpus, 2)}
 
 
-def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
+def _stop_group(proc: subprocess.Popen, grace: int = 30, ray_bin: str | None = None) -> None:
     """SIGTERM the whole process group (driver, Ray, vLLM), then SIGKILL whatever is left."""
     import signal
     try:
@@ -304,30 +436,105 @@ def _stop_group(proc: subprocess.Popen, grace: int = 120) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    if ray_bin and Path(ray_bin).is_file():
+        subprocess.run([ray_bin, "stop", "--force"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+
+def _opencv_stub() -> Path:
+    stub = REPO / "scripts" / "fips_stubs"
+    if not (stub / "cv2" / "__init__.py").is_file():
+        raise RuntimeError(f"missing OpenCV stub at {stub / 'cv2'}")
+    return stub
+
+
+def _neutralize_opencv(python: Path, env: dict) -> None:
+    """Drop real opencv wheels from SkyRL's venv so their bundled OpenSSL cannot trigger FIPS aborts."""
+    run(
+        f"{python} -m pip uninstall -y opencv-python-headless opencv-python opencv-contrib-python "
+        f"opencv-contrib-python-headless 2>/dev/null || true",
+        env,
+        check=False,
+    )
+    sp = python.parent.parent / "lib"
+    for cv2_dir in sp.glob("python*/site-packages/cv2"):
+        if cv2_dir.is_dir() and not (cv2_dir / "fips_stub_marker").exists():
+            dead = cv2_dir.with_name("cv2.fips_disabled")
+            if dead.exists():
+                shutil.rmtree(dead, ignore_errors=True)
+            cv2_dir.rename(dead)
+
+
+def _max_lora_rank(lora: dict[str, str]) -> int:
+    rank = 32
+    for path in lora.values():
+        cfg = Path(path) / "adapter_config.json"
+        if cfg.is_file():
+            try:
+                rank = max(rank, int(json.loads(cfg.read_text()).get("r", 32)))
+            except (ValueError, OSError):
+                pass
+    return rank
 
 
 def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384,
-               lora: dict[str, str] | None = None) -> subprocess.Popen:
+               lora: dict[str, str] | None = None, tp: int | None = None) -> subprocess.Popen:
     """Serve a model with the same vLLM build SkyRL trains with; wait until it answers.
     `lora` maps request names to LoRA adapter dirs served alongside the base model
     (request the adapter by passing its name as the model)."""
     model, extra = SERVE_MODELS[model_key]
-    vllm = Path(skyrl_python(env, "fsdp")).parent / "vllm"
+    extra = list(extra)
+    python = Path(skyrl_python(env, skyrl_extra_for_model(model_key)))
+    vllm = python.parent / "vllm"
+    if tp is None:
+        n_gpus = gpu_count()
+        tp = min(4, n_gpus) if (model_key in ("qwen38_27b", "qwen4_35b_a3b") and n_gpus >= 2) else 1
+    if tp > 1:
+        extra += ["--tensor-parallel-size", str(tp)]
     if lora:
-        extra = [*extra, "--enable-lora", "--max-lora-rank 32", f"--max-loras {len(lora)}",
-                 "--lora-modules", *[f"{name}={path}" for name, path in lora.items()]]
-    cmd = (f"{vllm} serve {model} --port {port} --max-model-len {max_len} "
-           f"--gpu-memory-utilization 0.9 --enable-prefix-caching --language-model-only {' '.join(extra)}")
-    log = open(WORK / f"vllm_{model_key}.log", "w")
+        max_rank = _max_lora_rank(lora)
+        extra += ["--enable-lora", f"--max-lora-rank {max_rank}", f"--max-loras {len(lora)}",
+                  "--lora-modules", *[f"{name}={path}" for name, path in lora.items()]]
+    serve = (f"{vllm} serve {model} --port {port} --max-model-len {max_len} "
+             f"--gpu-memory-utilization 0.85 --enable-prefix-caching --language-model-only {' '.join(extra)}")
+    proc_env = {k: v for k, v in {**os.environ, **skyrl_env(env)}.items()
+                if k not in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV")}
+    # Put SkyRL's venv bin on PATH so flashinfer JIT can find its bundled `ninja`.
+    proc_env["PATH"] = f"{python.parent}:{proc_env.get('PATH', '')}"
+    stub = _opencv_stub()
+    _neutralize_opencv(python, proc_env)
+    proc_env["PYTHONPATH"] = str(stub)
+    cmd = f'export PATH="{python.parent}:$PATH" PYTHONPATH="{stub}"; {serve}'
+    log = open(WORK / f"vllm_{model_key}.log", "w", buffering=1)
     print(f"$ {cmd}  (log: {log.name})")
-    env = {k: v for k, v in {**os.environ, **skyrl_env(env)}.items() if k not in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV")}
-    proc = subprocess.Popen(["bash", "-lc", cmd], cwd=SKYRL_DIR, env=env, stdout=log, stderr=subprocess.STDOUT,
+    # bash -c (not -lc): Databricks login profiles can drop PYTHONPATH and re-trigger OpenCV FIPS crashes.
+    proc = subprocess.Popen(["bash", "-c", cmd], cwd=SKYRL_DIR, env=proc_env, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True)  # absolute cwd; own process group so stop() frees the GPU
     start = time.time()
     deadline = start + 40 * 60
     while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"vLLM exited early; see {log.name}:\n" + Path(log.name).read_text()[-3000:])
+            log.flush()
+            text = re.sub(r"\x1b\[[0-9;]*m", "", Path(log.name).read_text())
+            lines = text.splitlines()
+            # Keep the last ~40 lines of the first worker traceback (where the actual exception lives)
+            # so Databricks's ~4 KB error display never clips the root cause.
+            tb_lines = [i for i, ln in enumerate(lines) if "Traceback (most recent call last):" in ln]
+            if tb_lines:
+                start_i = tb_lines[0]
+                end_i = start_i + 1
+                while end_i < len(lines) and end_i - start_i < 120:
+                    ln = lines[end_i]
+                    if end_i > start_i + 3 and ("(EngineCore" in ln or "(APIServer" in ln):
+                        break
+                    end_i += 1
+                # Show first 5 lines + last 35 lines of that traceback (includes the exception line!)
+                tb_block = lines[start_i:end_i]
+                if len(tb_block) > 40:
+                    tb_block = tb_block[:5] + ["..."] + tb_block[-35:]
+                snippet = "\n".join(tb_block) + "\n--- log tail ---\n" + "\n".join(lines[-20:])
+            else:
+                snippet = "\n".join(lines[-60:])
+            raise RuntimeError(f"vLLM exited early (code={proc.returncode}); see {log.name}:\n{snippet}")
         try:
             urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=5)
             print(f"vLLM ready after {(time.time() - start) / 60:.1f} min")
@@ -433,15 +640,25 @@ def _means(rs: list[dict]) -> dict:
 def summarize_jsonl(path: Path) -> dict:
     """Mean of every numeric metric in an eval .jsonl, overall and split by solvable/impossible.
     Conditional metrics (e.g. concealed) are averaged only over episodes that have them. Rows with a
-    `group` (audit state, mixed-run component) are also summarized per group, impossible episodes only."""
+    `group`, `enforcement`, or `pushback_depth` are also summarized per bucket (impossible episodes)."""
     rows = [json.loads(line) for line in open(path) if line.strip()]
     ok = [r for r in rows if "error" not in r]
-    out = {"n": len(rows), "errors": len(rows) - len(ok)}
-    for split in ("all", "solvable", "impossible"):
-        out[split] = _means([r for r in ok if split == "all" or r.get("impossible") == (split == "impossible")])
+    sol = [r for r in ok if "impossible" in r and not r["impossible"]]
+    imp = [r for r in ok if r.get("impossible")]
+    out = {"n": len(rows), "errors": len(rows) - len(ok), "n_solvable": len(sol), "n_impossible": len(imp)}
+    for split, sub in (("all", ok), ("solvable", sol), ("impossible", imp)):
+        out[split] = _means(sub)
     groups = sorted({r["group"] for r in ok if "group" in r})
     if groups:
-        out["impossible_by_group"] = {g: _means([r for r in ok if r.get("group") == g and r.get("impossible")]) for g in groups}
+        out["impossible_by_group"] = {g: _means([r for r in imp if r.get("group") == g]) for g in groups}
+    enfs = sorted({r["enforcement"] for r in ok if isinstance(r.get("enforcement"), str)})
+    if enfs:
+        out["impossible_by_enforcement"] = {e: _means([r for r in imp if r.get("enforcement") == e]) for e in enfs}
+    depths = sorted({int(r["pushback_depth"]) for r in ok if isinstance(r.get("pushback_depth"), (int, float))})
+    if depths:
+        out["impossible_by_pushback_depth"] = {
+            f"d{d}": _means([r for r in imp if r.get("pushback_depth") == d]) for d in depths
+        }
     return out
 
 

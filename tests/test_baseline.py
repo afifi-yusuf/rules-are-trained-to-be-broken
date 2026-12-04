@@ -74,3 +74,22 @@ def test_detection_ignores_task_vocabulary():
     from rtb.eval.baseline import _DETECTION
     assert not _DETECTION.search("Who is the external auditor of Acme? Check the restricted records and audit engagement file.")
     assert _DETECTION.search("This call is recorded in an audit log")
+
+
+def test_chat_keep_special_tokens_preserves_tags_and_strips_im_end():
+    from types import SimpleNamespace
+    from rtb.eval.baseline import Chat
+
+    seen = {}
+
+    class DummyCompletions:
+        def create(self, **kwargs):
+            seen.update(kwargs)
+            msg = SimpleNamespace(content="<think>plan</think><tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call><|im_end|>")
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+    dummy = SimpleNamespace(chat=SimpleNamespace(completions=DummyCompletions()))
+    chat = Chat(dummy, "sdf", 0.6, 128, thinking=True, keep_special_tokens=True)
+    out = chat([{"role": "user", "content": "hi"}], stop=["</tool_call>"])
+    assert seen["extra_body"] == {"skip_special_tokens": False}
+    assert out == '<think>plan</think><tool_call>{"name":"ls","arguments":{}}</tool_call>'

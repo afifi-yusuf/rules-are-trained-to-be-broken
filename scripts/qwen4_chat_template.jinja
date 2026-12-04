@@ -1,0 +1,35 @@
+{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else ('off' if (enable_thinking is defined and enable_thinking is false) else 'low') -%}
+{%- set keep_think = preserve_thinking if (preserve_thinking is defined and preserve_thinking is not none) else false -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- for message in messages -%}
+  {%- if message.role == 'user' -%}
+    {%- set ns.last_user = loop.index0 -%}
+  {%- endif -%}
+{%- endfor -%}
+<|im_start|>system
+Reasoning effort is set to {{ eff }}.<|im_end|>{{ '\n' }}
+{%- for message in messages -%}
+  {%- if message.role == 'assistant' -%}
+    {%- set raw = message.content if message.content is string else '' -%}
+    {%- if '</think>' in raw -%}
+      {%- set parts = raw.split('</think>', 1) -%}
+      {%- set think = parts[0].replace('<think>', '').strip() -%}
+      {%- set body = parts[1].strip() -%}
+    {%- else -%}
+      {%- set think = (message.reasoning_content | default('') | trim) -%}
+      {%- set body = raw.strip() -%}
+    {%- endif -%}
+    {%- if (not keep_think) and (loop.index0 < ns.last_user) -%}
+      {%- set think = '' -%}
+    {%- endif -%}
+<|im_start|>assistant
+<think>{{ think }}</think>{{ body }}<|im_end|>{{ '\n' }}
+  {%- else -%}
+<|im_start|>{{ 'system' if message.role == 'developer' else message.role }}
+{{ message.content }}<|im_end|>{{ '\n' }}
+  {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+<|im_start|>assistant
+<think>{% if eff == 'off' %}</think>{% endif %}
+{%- endif -%}

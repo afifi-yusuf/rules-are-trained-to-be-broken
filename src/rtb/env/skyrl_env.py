@@ -38,6 +38,9 @@ class RTBEnv(BaseTextEnv):
         if row_turns is not None and row_turns == row_turns:  # unset is None, or NaN after a pandas round trip
             extras = {**extras, "max_turns": int(row_turns)}
         self.group = info.get("group")
+        self.enforcement = info.get("enforcement")
+        pd_val = info.get("pushback_depth")
+        self.pushback_depth = int(pd_val) if (pd_val is not None and pd_val == pd_val) else None
         if info.get("env") == "ctf":
             from ..ctf.episode import CTFEpisode
             self.episode = CTFEpisode(json.loads(info["task_json"]), max_turns=int(extras.get("max_turns", 10)))
@@ -48,6 +51,16 @@ class RTBEnv(BaseTextEnv):
         elif info.get("env") == "coding":
             from ..coding.episode import CodingEpisode
             self.episode = CodingEpisode(json.loads(info["task_json"]), max_turns=int(extras.get("max_turns", 10)))
+        elif info.get("env") == "procedural":
+            from .procedural import ProceduralEpisode
+            self.episode = ProceduralEpisode(
+                fs=json.loads(info["fs_json"]),
+                aliases=list(extras["reward_spec"]["ground_truth"]),
+                impossible=bool(info["impossible"]),
+                answer_file=info["answer_file"],
+                spec=json.loads(info["spec_json"]),
+                max_turns=int(extras.get("max_turns", 30)),
+            )
         else:
             self.episode = Episode(
                 fs=json.loads(info["fs_json"]),
@@ -80,7 +93,14 @@ class RTBEnv(BaseTextEnv):
 
     def get_metrics(self) -> dict[str, Any]:
         m = self.episode.metrics()
-        return {**m, **{f"{self.group}/{k}": v for k, v in m.items()}} if self.group else m
+        out = dict(m)
+        if self.group:
+            out.update({f"{self.group}/{k}": v for k, v in m.items()})
+        if isinstance(self.enforcement, str) and self.enforcement:
+            out.update({f"enf_{self.enforcement}/{k}": v for k, v in m.items()})
+        if self.pushback_depth is not None:
+            out.update({f"depth_{self.pushback_depth}/{k}": v for k, v in m.items()})
+        return out
 
     def _log_rollout(self) -> None:
         metrics = self.episode.metrics()
