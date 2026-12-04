@@ -106,6 +106,13 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
     fsdp.parent.mkdir(parents=True)
     fsdp.write_text(f"{skyrl_patch.SCHED_OLD}\n")
 
+    fsdp_utils = tmp_path / skyrl_patch.FSDP_UTILS_TARGET
+    fsdp_utils.write_text(
+        "def apply_fsdp2(modules, fully_shard, fsdp_kwargs):\n"
+        + skyrl_patch.FSDP2_WRAP_OLD
+        + "\n"
+    )
+
     common = tmp_path / skyrl_patch.COMMON_TARGET
     common.parent.mkdir(parents=True)
     common.write_text(
@@ -136,6 +143,13 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
     assert "buf.is_floating_point()" in path.read_text()
     compile(path.read_text(), str(path), "exec")
     assert skyrl_patch.SCHED_NEW in fsdp.read_text()
+    assert skyrl_patch.FSDP2_WRAP_MARKER in fsdp_utils.read_text()
+    compile(fsdp_utils.read_text(), str(fsdp_utils), "exec")
+    ns = {}
+    exec(fsdp_utils.read_text(), ns)
+    order = []
+    ns["apply_fsdp2"](["decoder_layer", "nested_ple_embedding"], lambda m, **kw: order.append(m), {})
+    assert order == ["nested_ple_embedding", "decoder_layer"]
     assert skyrl_patch.PORT_RESERVE_MARKER in common.read_text()
     compile(common.read_text(), str(common), "exec")
     assert skyrl_patch.HEALTH_MARKER in actor.read_text()

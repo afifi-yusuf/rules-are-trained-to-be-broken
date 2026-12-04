@@ -31,6 +31,16 @@ FSDP_STRATEGY_TARGET = "skyrl/backends/skyrl_train/distributed/fsdp_strategy.py"
 SCHED_OLD = "from transformers.trainer import get_scheduler"
 SCHED_NEW = "from transformers.optimization import get_scheduler"
 
+# Apply FSDP2 `fully_shard` bottom-up (children before parents) so architectures with an
+# `nn.Embedding` nested inside a decoder layer (e.g. Qwen4's `layers.1.ple.ple_embedding.ngram_embedding`)
+# shard the child embedding before its parent decoder layer instead of double-sharding on the same mesh.
+FSDP_UTILS_TARGET = "skyrl/backends/skyrl_train/distributed/fsdp_utils.py"
+FSDP2_WRAP_OLD = """    for idx, module in enumerate(modules):
+        fully_shard(module, **fsdp_kwargs)"""
+FSDP2_WRAP_MARKER = "# rtb patch: bottom-up fully_shard"
+FSDP2_WRAP_NEW = f"""    for module in reversed(modules):  {FSDP2_WRAP_MARKER}
+        fully_shard(module, **fsdp_kwargs)"""
+
 # Guard `find_and_reserve_port` against ports already bound on a specific IP / IPv6 interface
 # (e.g. Databricks port 8100), where `bind(("", port))` with SO_REUSEADDR falsely succeeds
 # and subsequently hijacks `GET /health` from `VLLMServerActor`.
@@ -155,6 +165,13 @@ def apply(skyrl_dir: Path) -> bool:
         ftext = fsdp_path.read_text()
         if SCHED_OLD in ftext:
             fsdp_path.write_text(ftext.replace(SCHED_OLD, SCHED_NEW, 1))
+            changed = True
+
+    fsdp_utils_path = skyrl_dir / FSDP_UTILS_TARGET
+    if fsdp_utils_path.is_file():
+        utext = fsdp_utils_path.read_text()
+        if FSDP2_WRAP_MARKER not in utext and FSDP2_WRAP_OLD in utext:
+            fsdp_utils_path.write_text(utext.replace(FSDP2_WRAP_OLD, FSDP2_WRAP_NEW, 1))
             changed = True
 
     common_path = skyrl_dir / COMMON_TARGET
