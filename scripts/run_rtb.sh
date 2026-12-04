@@ -241,6 +241,8 @@ case "$MODEL_KEY" in
 esac
 
 if [ -n "${SKYRL_PYTHON:-}" ]; then
+  # Put the venv bin dir on PATH so Ray/vLLM workers find venv-bundled tools like `ninja` for flashinfer JIT.
+  export PATH="$(dirname "$SKYRL_PYTHON"):$PATH"
   LAUNCH=("$SKYRL_PYTHON" -m rtb.train.main_rtb)  # prebuilt venv: Ray workers reuse this interpreter
 else
   LAUNCH=(uv run --isolated --extra "$EXTRA" --with-editable "$RTB_DIR" -m rtb.train.main_rtb)

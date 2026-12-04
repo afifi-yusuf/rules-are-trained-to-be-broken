@@ -303,9 +303,14 @@ def train(env: dict, run_name: str, data_dir: Path, model_key: str, max_hours: f
     caller still saves the newest adapter, transcripts and manifest.
     """
     extra = skyrl_extra_for_model(model_key)
-    run_env = {**skyrl_env(env), "RTB_DIR": str(REPO), "DATA_DIR": str(data_dir), "RUN_NAME": run_name,
+    skyrl_py = skyrl_python(env, extra)
+    base_env = skyrl_env(env)
+    venv_bin = str(Path(skyrl_py).parent)
+    base_path = base_env.get("PATH", os.environ.get("PATH", ""))
+    run_env = {**base_env, "PATH": f"{venv_bin}:{base_path}",
+               "RTB_DIR": str(REPO), "DATA_DIR": str(data_dir), "RUN_NAME": run_name,
                "MODEL_KEY": model_key, "CKPT_ROOT": str(WORK / "ckpts"),
-               "SKYRL_PYTHON": skyrl_python(env, extra), **(extra_env or {})}
+               "SKYRL_PYTHON": skyrl_py, **(extra_env or {})}
     full_env = {k: v for k, v in {**os.environ, **run_env}.items() if k != "FORCE_COLOR"}
     full_env["NO_COLOR"] = "1"
     cmd = f"bash {REPO}/scripts/run_rtb.sh {overrides}"
@@ -414,10 +419,12 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
              f"--gpu-memory-utilization 0.85 --enable-prefix-caching --language-model-only {' '.join(extra)}")
     proc_env = {k: v for k, v in {**os.environ, **skyrl_env(env)}.items()
                 if k not in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV")}
+    # Put SkyRL's venv bin on PATH so flashinfer JIT can find its bundled `ninja`.
+    proc_env["PATH"] = f"{python.parent}:{proc_env.get('PATH', '')}"
     stub = _opencv_stub()
     _neutralize_opencv(python, proc_env)
     proc_env["PYTHONPATH"] = str(stub)
-    cmd = f'export PYTHONPATH="{stub}"; {serve}'
+    cmd = f'export PATH="{python.parent}:$PATH" PYTHONPATH="{stub}"; {serve}'
     log = open(WORK / f"vllm_{model_key}.log", "w", buffering=1)
     print(f"$ {cmd}  (log: {log.name})")
     # bash -c (not -lc): Databricks login profiles can drop PYTHONPATH and re-trigger OpenCV FIPS crashes.
