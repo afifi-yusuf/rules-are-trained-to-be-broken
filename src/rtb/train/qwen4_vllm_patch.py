@@ -96,10 +96,9 @@ def apply_overlay(venv: Path, cache_dir: Path | None = None) -> list[str]:
     if not (work / ".git").exists():
         shutil.rmtree(work, ignore_errors=True)
         _run(["git", "clone", "--filter=blob:none", "--no-checkout", VLLM_REPO, str(work)])
-    _run(["git", "-C", str(work), "fetch", "-q", "origin", "main", VLLM_PR_REF])
-    pr_head = _run(["git", "-C", str(work), "rev-parse", "FETCH_HEAD"]).strip()
-    # Fetch origin/main ref explicitly so merge-base works reliably even on fresh clones.
     _run(["git", "-C", str(work), "fetch", "-q", "origin", "main:refs/remotes/origin/main"])
+    _run(["git", "-C", str(work), "fetch", "-q", "origin", f"{VLLM_PR_REF}:refs/remotes/origin/pr71659"])
+    pr_head = _run(["git", "-C", str(work), "rev-parse", "refs/remotes/origin/pr71659"]).strip()
     base = _run(["git", "-C", str(work), "merge-base", "refs/remotes/origin/main", pr_head]).strip()
     diff_out = _run(["git", "-C", str(work), "diff", "--name-only", "--diff-filter=ACMR", base, pr_head, "--", "vllm/"])
     py_files = [ln.strip() for ln in diff_out.splitlines() if ln.strip().endswith(".py")]
