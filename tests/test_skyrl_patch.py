@@ -137,6 +137,19 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
         + skyrl_patch.HEALTH_OLD
         + "\n                except Exception:\n                    pass\n"
     )
+    client = tmp_path / skyrl_patch.REMOTE_CLIENT_TARGET
+    client.parent.mkdir(parents=True, exist_ok=True)
+    client.write_text(
+        "class RemoteInferenceClient:\n"
+        "    def __init__(self, tokenizer=None):\n"
+        "        self.tokenizer = tokenizer\n"
+        "        self._generate_client = object()\n"
+        "        self._gen_sem = object()\n"
+        "        self._detok_sem = object()\n"
+        "        self._sem_loop = object()\n"
+        + skyrl_patch.CLIENT_GETSTATE_OLD
+        + "\n"
+    )
 
     assert skyrl_patch.apply(tmp_path)
     assert not skyrl_patch.apply(tmp_path)
@@ -154,6 +167,13 @@ def test_qwen4_skyrl_compat_patches(tmp_path):
     compile(common.read_text(), str(common), "exec")
     assert skyrl_patch.HEALTH_MARKER in actor.read_text()
     compile(actor.read_text(), str(actor), "exec")
+    assert skyrl_patch.CLIENT_GETSTATE_MARKER in client.read_text()
+    compile(client.read_text(), str(client), "exec")
+    cns = {}
+    exec(client.read_text(), cns)
+    inst = cns["RemoteInferenceClient"](tokenizer=object())
+    assert inst.__getstate__()["tokenizer"] is None
+    assert inst.tokenizer is not None
 
 
 def test_qwen4_vllm_patch_custom_ops_idempotent():

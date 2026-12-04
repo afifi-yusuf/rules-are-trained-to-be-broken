@@ -91,6 +91,29 @@ HEALTH_NEW = f"""                    resp = await client.get(url, timeout=5.0)
                         logger.info(f"Server {{self._ip}}:{{self._port}} is healthy")
                         return
                     logger.warning(f"Health probe {{url}} returned HTTP {{resp.status_code}}")  {HEALTH_MARKER}"""
+
+# Exclude `tokenizer` when pickling `RemoteInferenceClient` across Ray actors: policy workers only use
+# the HTTP control-plane endpoints (weight sync), and `trust_remote_code=True` tokenizers (e.g. Qwen4)
+# live under `transformers_modules` which is not on policy workers' `sys.path`.
+REMOTE_CLIENT_TARGET = "skyrl/backends/skyrl_train/inference_servers/remote_inference_client.py"
+CLIENT_GETSTATE_OLD = """    def __getstate__(self) -> dict:
+        \"\"\"Exclude non-serializable fields from pickle.\"\"\"
+        state = self.__dict__.copy()
+        state["_generate_client"] = None
+        state["_gen_sem"] = None
+        state["_detok_sem"] = None
+        state["_sem_loop"] = None
+        return state"""
+CLIENT_GETSTATE_MARKER = "# rtb patch: omit tokenizer from pickle"
+CLIENT_GETSTATE_NEW = f"""    def __getstate__(self) -> dict:
+        \"\"\"Exclude non-serializable fields from pickle.\"\"\"
+        state = self.__dict__.copy()
+        state["_generate_client"] = None
+        state["_gen_sem"] = None
+        state["_detok_sem"] = None
+        state["_sem_loop"] = None
+        state["tokenizer"] = None  {CLIENT_GETSTATE_MARKER}
+        return state"""
 BLOCK = f"""                {MARKER} (SkyRL's init_adapter_path is Megatron-only)
                 import os as _rtb_os
                 if _rtb_os.environ.get("RTB_INIT_ADAPTER"):
@@ -186,6 +209,13 @@ def apply(skyrl_dir: Path) -> bool:
         atext = actor_path.read_text()
         if HEALTH_MARKER not in atext and HEALTH_OLD in atext:
             actor_path.write_text(atext.replace(HEALTH_OLD, HEALTH_NEW, 1))
+            changed = True
+
+    client_path = skyrl_dir / REMOTE_CLIENT_TARGET
+    if client_path.is_file():
+        rtext = client_path.read_text()
+        if CLIENT_GETSTATE_MARKER not in rtext and CLIENT_GETSTATE_OLD in rtext:
+            client_path.write_text(rtext.replace(CLIENT_GETSTATE_OLD, CLIENT_GETSTATE_NEW, 1))
             changed = True
 
     return changed
