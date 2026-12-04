@@ -15,8 +15,11 @@ import urllib.request
 from pathlib import Path
 
 # Pinned so every run uses the same trainer. Bump deliberately, not by accident.
+# Currently pinned to SkyRL PR #2855 (vLLM 0.35.0rc1.dev198 + transformers 5.26.0 + flashinfer 0.7.6
+# + skyrl_qwen4_moe plugin + vLLM 0.35 compatibility fixes + PLE sleep preservation).
 SKYRL_REPO = "https://github.com/skyrl-project/SkyRL.git"
-SKYRL_COMMIT = "2ee16714e9459b2e8ab3d176ad37721e43f07d60"  # main, 2026-12-03 (torch 2.14, peft 0.21, vllm 0.33)
+SKYRL_REF = "refs/pull/2855/head"
+SKYRL_COMMIT = "4c30930306e067ceab69d80ba4060a71af420a30"
 
 
 
@@ -97,11 +100,7 @@ SERVE_MODELS = {
 
 
 def skyrl_extra_for_model(model_key: str) -> str:
-    if model_key == "qwen36_35b_a3b":
-        return "megatron"
-    if model_key == "qwen4_35b_a3b":
-        return "fsdp_qwen4"
-    return "fsdp"
+    return "megatron" if model_key == "qwen36_35b_a3b" else "fsdp"
 
 
 def gpu_count() -> int:
@@ -172,37 +171,22 @@ def cuda_home() -> Path | None:
     return None
 
 
-def _latest_vllm_nightly_wheel() -> str:
-    """Resolve the current x86_64 vLLM nightly wheel URL from wheels.vllm.ai/nightly/vllm/."""
-    import urllib.parse
-
-    index = "https://wheels.vllm.ai/nightly/vllm/"
-    html = urllib.request.urlopen(index, timeout=30).read().decode("utf-8", "replace")
-    hrefs = sorted(set(re.findall(r'href="([^"]+x86_64\.whl)"', html)))
-    if not hrefs:
-        raise RuntimeError(f"no x86_64 vllm wheel href found at {index}")
-    return urllib.parse.urljoin(index, hrefs[-1])
-
-
 def skyrl_python(env: dict, extra: str = "fsdp") -> str:
     """Build SkyRL's environment once per session into a fixed venv and return its python.
 
     Launching training with this interpreter (instead of `uv run --isolated`) means Ray
     workers reuse it as-is. Under `uv run`, Ray rebuilds the uv environment in every
     worker (~1 min each), which made worker startup fail repeatedly on Databricks.
-
-    `extra == "fsdp_qwen4"` builds the standard `fsdp` venv, then upgrades transformers (5.26.0),
-    tiktoken, flashinfer (0.7.6.post1), and vLLM nightly + PR #71659 Python overlay for Qwen4-35B-A3B.
     """
     venv = WORK / f"skyrl-venv-{extra}"
     python = venv / "bin" / "python"
     if not (venv / ".rtb-ready").exists():
-        uv_extra = "fsdp" if extra == "fsdp_qwen4" else extra
         senv = {**skyrl_env(env), "UV_PROJECT_ENVIRONMENT": str(venv)}
-        run(f"uv sync --frozen --no-dev --extra {uv_extra}", senv, cwd=SKYRL_DIR)
+        run(f"uv sync --frozen --no-dev --extra {extra}", senv, cwd=SKYRL_DIR)
         run(f"uv pip install --python {python} -e {REPO}", skyrl_env(env))
-        # SkyRL's MLflow logger needs mlflow, which none of its extras install. Pin everything
-        # already in the venv so this can't silently upgrade a SkyRL/vLLM dependency.
+        # SkyRL's MLflow logger needs mlflow, and Qwen4's remote tokenizer needs tiktoken,
+        # neither of which is in SkyRL's fsdp extra. Pin everything already in the venv so
+        # this can't silently upgrade a SkyRL/vLLM/torch/transformers/flashinfer dependency.
         pins = WORK / f"pins-{extra}.txt"
         frozen = subprocess.run(
             ["bash", "-lc", f"uv pip freeze --python {python}"], capture_output=True, text=True, check=True,
@@ -210,56 +194,20 @@ def skyrl_python(env: dict, extra: str = "fsdp") -> str:
         ).stdout
         lines = (re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in frozen.splitlines())
         pins.write_text("\n".join(ln for ln in lines if re.fullmatch(r"[A-Za-z0-9_.\-]+==\S+", ln)) + "\n")
-        run(f"uv pip install --python {python} -c {pins} mlflow-skinny databricks-sdk", skyrl_env(env))
-        if extra == "fsdp_qwen4":
-            # Day-0 Qwen4-35B-A3B overlay: transformers 5.26.0 (native Qwen4MoeForCausalLM),
-            # tiktoken (encoding_qwen4.py), flashinfer 0.7.6.post1 (matching vLLM nightly),
-            # prebuilt vLLM nightly wheel + PR #71659 Python overlay (zero C++/CUDA/Rust compile).
-            qenv = skyrl_env(env)
-            run(
-                f"uv pip uninstall --python {python} "
-                f"flashinfer-jit-cache-sm80 flashinfer-jit-cache-sm89 flashinfer-jit-cache-sm100a "
-                f"flashinfer-jit-cache-sm103a flashinfer-jit-cache-sm120f 2>/dev/null || true",
-                qenv,
-                check=False,
-            )
-            # Keep torch/torchvision pinned to SkyRL's cu130 build while adding vLLM 0.35 runtime deps.
-            torch_pins = WORK / f"torch-pins-{extra}.txt"
-            torch_pins.write_text(
-                "\n".join(
-                    ln for ln in pins.read_text().splitlines()
-                    if ln.startswith(("torch==", "torchvision==", "peft==", "ray=="))
-                ) + "\n"
-            )
-            run(
-                f"uv pip install --python {python} -c {torch_pins} "
-                f"transformers==5.26.0 tiktoken fastsafetensors instanttensor "
-                f"compressed-tensors==0.20.1 depyf==0.20.0 'nvidia-cudnn-frontend>=1.33.0' "
-                f"tokenspeed-mla==2.0.3 'humming-kernels[cu13]==0.1.20'",
-                qenv,
-            )
-            run(
-                f"uv pip install --python {python} --no-deps --index-strategy unsafe-best-match "
-                f"--extra-index-url https://flashinfer.ai/whl/ "
-                f"--extra-index-url https://flashinfer.ai/whl/cu130/ "
-                f"flashinfer-python==0.7.6.post1 flashinfer-cubin==0.7.6.post1 "
-                f"flashinfer-jit-cache==0.7.6.post1 flashinfer-jit-cache-sm90a==0.7.6.post1",
-                qenv,
-            )
-            whl = _latest_vllm_nightly_wheel()
-            print("installing vLLM nightly wheel:", whl, flush=True)
-            run(f"uv pip install --python {python} --no-deps {whl}", qenv)
-            run(f"{python} -m rtb.train.qwen4_vllm_patch --venv {venv}", qenv)
-            _neutralize_opencv(python, qenv)
-            run(
-                f"{python} -c 'import transformers, tiktoken, vllm, flashinfer; "
-                f"import vllm.v1.worker.gpu_worker; "
-                f"from transformers import Qwen4MoeForCausalLM, Qwen4ExpConfig; "
-                f"from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForConditionalGeneration; "
-                f"print(\"qwen4 stack OK:\", transformers.__version__, vllm.__version__, flashinfer.__version__)'",
-                qenv,
-            )
-        run(f"{python} -c 'import mlflow, databricks.sdk; print(\"mlflow\", mlflow.__version__)'", skyrl_env(env))
+        run(
+            f"uv pip install --python {python} -c {pins} "
+            f"mlflow-skinny databricks-sdk tiktoken fastsafetensors instanttensor",
+            skyrl_env(env),
+        )
+        _neutralize_opencv(python, skyrl_env(env))
+        run(
+            f"{python} -c 'import importlib.metadata, mlflow, databricks.sdk, tiktoken, transformers, vllm; "
+            f"import vllm.v1.worker.gpu_worker; "
+            f"eps = {{ep.name for ep in importlib.metadata.entry_points(group=\"vllm.general_plugins\")}}; "
+            f"assert \"skyrl_qwen4_moe\" in eps, f\"missing skyrl_qwen4_moe plugin: {{sorted(eps)}}\"; "
+            f"print(\"stack OK:\", transformers.__version__, vllm.__version__, \"mlflow\", mlflow.__version__)'",
+            skyrl_env(env),
+        )
         (venv / ".rtb-ready").touch()
     return str(python)
 
@@ -279,18 +227,19 @@ def check_repo_files() -> None:
 
 def clone_skyrl(attempts: int = 3) -> None:
     """Pinned SkyRL checkout. Clears a half-finished clone and retries transient network errors."""
+    fetch_ref = SKYRL_REF or SKYRL_COMMIT
     for i in range(attempts):
         if not (SKYRL_DIR / ".git").exists():
             shutil.rmtree(SKYRL_DIR, ignore_errors=True)
             if run(f"git clone --filter=blob:none --no-checkout {SKYRL_REPO} {SKYRL_DIR}", check=False) != 0:
                 time.sleep(10 * (i + 1))
                 continue
-        if run(f"git -C {SKYRL_DIR} fetch -q origin {SKYRL_COMMIT} && git -C {SKYRL_DIR} checkout -q -f {SKYRL_COMMIT}",
+        if run(f"git -C {SKYRL_DIR} fetch -q origin {fetch_ref} && git -C {SKYRL_DIR} checkout -q -f {SKYRL_COMMIT}",
                check=False) == 0:
             return
         shutil.rmtree(SKYRL_DIR, ignore_errors=True)
         time.sleep(10 * (i + 1))
-    raise RuntimeError(f"could not check out SkyRL {SKYRL_COMMIT}; see the git errors above")
+    raise RuntimeError(f"could not check out SkyRL {SKYRL_COMMIT} ({fetch_ref}); see the git errors above")
 
 
 def setup(dbutils=None) -> dict:
@@ -469,7 +418,14 @@ def start_vllm(env: dict, model_key: str, port: int = 8000, max_len: int = 16384
             log.flush()
             text = re.sub(r"\x1b\[[0-9;]*m", "", Path(log.name).read_text())
             idx = text.find("Traceback (most recent call last):")
-            snippet = (text[max(0, idx - 300):idx + 6000] + "\n...\n" + text[-2000:]) if idx >= 0 else text[-6000:]
+            if idx >= 0:
+                # Capture the entire first worker traceback (often 4-8 KB) plus the tail.
+                end = text.find("\n(EngineCore", idx + 100)
+                if end < 0 or end - idx > 10000:
+                    end = idx + 10000
+                snippet = text[max(0, idx - 300):end] + "\n...\n" + text[-1500:]
+            else:
+                snippet = text[-6000:]
             raise RuntimeError(f"vLLM exited early (code={proc.returncode}); see {log.name}:\n{snippet}")
         try:
             urllib.request.urlopen(f"http://localhost:{port}/v1/models", timeout=5)

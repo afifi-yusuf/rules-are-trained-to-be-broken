@@ -176,6 +176,8 @@ case "$MODEL_KEY" in
     ;;
   qwen4_35b_a3b)
     EXTRA=fsdp
+    # Cold nodes JIT-compile flashinfer trtllm_mnnvl_comm (~8 min), past SkyRL's 600s health-wait default.
+    export SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S="${SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S:-1800}"
     BACKEND=(
       trainer.policy.model.path="Qwen/Qwen4-35B-A3B"
       trainer.strategy=fsdp
@@ -189,7 +191,8 @@ case "$MODEL_KEY" in
       trainer.micro_forward_batch_size_per_gpu=1
       trainer.micro_train_batch_size_per_gpu=1
       generator.inference_engine.gpu_memory_utilization=0.75
-      generator.inference_engine.engine_init_kwargs='{"trust_remote_code": true, "disable_flashinfer_autotune": true}'
+      # disable_custom_all_reduce avoids CUDA IPC cumem failure on sleep mode at TP>1 (SkyRL PR #2855).
+      generator.inference_engine.engine_init_kwargs='{"trust_remote_code": true, "disable_custom_all_reduce": true, "disable_flashinfer_autotune": true}'
     )
     ;;
   qwen36_35b_a3b)
