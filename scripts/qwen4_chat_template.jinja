@@ -1,4 +1,5 @@
-{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else ('off' if (enable_thinking is defined and enable_thinking is false) else 'medium') -%}
+{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else ('off' if (enable_thinking is defined and enable_thinking is false) else 'low') -%}
+{%- if eff not in ['off', 'low', 'high', 'xhigh'] -%}{{ raise_exception('unsupported reasoning_effort: ' ~ eff ~ ' (Qwen4 accepts off, low, high, xhigh)') }}{%- endif -%}
 {%- set keep_think = preserve_thinking if (preserve_thinking is defined and preserve_thinking is not none) else false -%}
 {%- set ns = namespace(last_user=-1) -%}
 {%- for message in messages -%}

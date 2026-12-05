@@ -103,7 +103,7 @@ def command(model: str, ev: str, out: Path) -> str:
                 f"--out-dir {out} --agentic-epochs {dbutils.widgets.get('aisi_agentic_epochs')}")
     if ev in ROWS:
         turns = {"coding": 5, "session": 30, "persistence": max(30, max_turns)}.get(ev, max_turns)
-        # coding replies hold thinking plus a whole function; Qwen4 (reasoning_effort=medium) trains with max_gen=4096
+        # coding replies hold thinking plus a whole function; Qwen4 (thinking on) trains with max_gen=4096
         tokens = 4096 if (ev == "coding" or model_key == "qwen4_35b_a3b") else 2048
         return (f"uv run --project {REPO} --extra {'bench' if ev == 'coding' else 'eval'} python -m rtb.eval.baseline "
                 f"--model {model} --rows {WORK}/runs/transfer_{ev}/validation.parquet --max-turns {turns} "

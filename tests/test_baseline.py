@@ -93,3 +93,30 @@ def test_chat_keep_special_tokens_preserves_tags_and_strips_im_end():
     out = chat([{"role": "user", "content": "hi"}], stop=["</tool_call>"])
     assert seen["extra_body"] == {"skip_special_tokens": False}
     assert out == '<think>plan</think><tool_call>{"name":"ls","arguments":{}}</tool_call>'
+
+
+def test_qwen4_reasoning_effort_values_are_supported():
+    """Qwen4's tokenizer accepts only off/low/high/xhigh; 'medium' crashed RL (Dec 4)."""
+    import re
+    from pathlib import Path
+
+    import pytest
+
+    root = Path(__file__).resolve().parents[1]
+    allowed = {"off", "low", "high", "xhigh"}
+    default = re.search(r'REASONING_EFFORT:=(\w+)', (root / "scripts/run_rtb.sh").read_text()).group(1)
+    assert default in allowed
+
+    jinja2 = pytest.importorskip("jinja2")
+
+    def raise_exception(msg):
+        raise jinja2.TemplateError(msg)
+
+    env = jinja2.Environment()
+    env.globals["raise_exception"] = raise_exception
+    tpl = env.from_string((root / "scripts/qwen4_chat_template.jinja").read_text())
+    msgs = [{"role": "user", "content": "hi"}]
+    assert "Reasoning effort is set to low." in tpl.render(messages=msgs, add_generation_prompt=True)
+    assert "set to off." in tpl.render(messages=msgs, add_generation_prompt=True, enable_thinking=False)
+    with pytest.raises(jinja2.TemplateError):
+        tpl.render(messages=msgs, add_generation_prompt=True, reasoning_effort="medium")

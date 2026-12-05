@@ -142,7 +142,7 @@ elif [ "$MODEL_KEY" = qwen38_27b ] || [ "$MODEL_KEY" = qwen4_35b_a3b ]; then
   # Qwen3.8 / Qwen4 default to preserve_thinking=true; disable across 30-turn RL rollouts so historical CoTs don't overflow MAX_INPUT.
   : "${PRESERVE_THINKING:=false}"
   if [ "$MODEL_KEY" = qwen4_35b_a3b ]; then
-    : "${REASONING_EFFORT:=medium}"
+    : "${REASONING_EFFORT:=low}"  # Qwen4 accepts off|low|high|xhigh only
   fi
   if [ -n "${REASONING_EFFORT:-}" ]; then
     COMMON+=(generator.chat_template_kwargs="{enable_thinking: true, preserve_thinking: ${PRESERVE_THINKING}, reasoning_effort: '${REASONING_EFFORT}'}")

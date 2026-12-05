@@ -137,7 +137,7 @@ run(f"uv run --project {REPO} --extra train --extra bench python -m rtb.train.ma
 
 dst = WORK / "adapters" / run_name
 shutil.copytree(adapter_dir, dst, dirs_exist_ok=True)
-# Qwen4 (reasoning_effort=medium) uses 4096-token replies, matching its RL max_gen.
+# Qwen4 (thinking on) uses 4096-token replies, matching its RL max_gen.
 eval_tokens = 4096 if model_key == "qwen4_35b_a3b" else 2048
 server = start_vllm(env, model_key, lora={"sdf": str(dst)}, max_len=32768 if eval_tokens > 2048 else 24576)
 try:
