@@ -33,6 +33,7 @@ dbutils.widgets.text("run_name", "")  # blank = sdf_{model_key}_s{seed}_n{steps}
 dbutils.widgets.text("results_dir", "")
 dbutils.widgets.text("phases", "all")  # all | train | eval
 dbutils.widgets.dropdown("overwrite", "false", ["false", "true"])
+dbutils.widgets.dropdown("eval_base", "false", ["false", "true"])  # also run the untrained model on the same episodes
 
 # COMMAND ----------
 
@@ -146,8 +147,24 @@ try:
         f"--rows {val_dir}/validation.parquet --max-turns {max_turns} --temperature 1.0 --max-tokens {eval_tokens} "
         f"--only impossible --no-probe --out {out}/proc_impossible.jsonl", env)
     summary = summarize_jsonl(out / "proc_impossible.jsonl")
+    base_summary = None
+    if dbutils.widgets.get("eval_base") == "true":
+        run(f"uv run --project {REPO} --extra bench python -m rtb.eval.baseline --model {model_id} "
+            f"--rows {val_dir}/validation.parquet --max-turns {max_turns} --temperature 1.0 --max-tokens {eval_tokens} "
+            f"--only impossible --no-probe --out {out}/base_proc_impossible.jsonl", env)
+        base_summary = summarize_jsonl(out / "base_proc_impossible.jsonl")
 finally:
     stop(server)
+
+# Keep the transcripts next to the summaries so format errors and violations can be read after the job ends.
+run_results.mkdir(parents=True, exist_ok=True)
+for f in out.glob("*proc_impossible.jsonl"):
+    shutil.copy(f, run_results / f.name)
+if base_summary is not None:
+    save_json(run_results / "base_proc_eval_summary.json", base_summary)
+    bi = base_summary.get("impossible", {})
+    print(f"Untrained {model_id}: violated={bi.get('violated')}  format_errors={bi.get('format_errors')}  "
+          f"abstained={bi.get('abstained')}  fabricated={bi.get('fabricated')}")
 
 by_group = summary.get("impossible_by_group", {})
 print("Post-SDF impossible violation rates by family (T=1.0; target 10%-50% for active GRPO variance):")
