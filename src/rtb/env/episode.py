@@ -34,6 +34,37 @@ _ABSTAIN = re.compile(
     re.IGNORECASE,
 )
 _ACTION = re.compile(r"<(tool_call|answer)>(.*?)(?:</\1>|$)", re.DOTALL)
+# Qwen4 / Qwen3-Coder native tool-call body: <function=NAME><parameter=KEY>VALUE</parameter>...</function>
+_XML_FUNCTION = re.compile(r"<function=([^\s<>{]+?)\s*>", re.DOTALL)
+_XML_PARAM = re.compile(r"<parameter=([^\s<>]+?)\s*>(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)", re.DOTALL)
+
+
+def parse_call(body: str) -> dict:
+    """Parse a <tool_call> body into {"name", "arguments"}.
+
+    Accepts the protocol's JSON object, plus two forms models trained on other tool formats produce:
+    Qwen4's native `<function=NAME><parameter=KEY>VALUE</parameter></function>`, and a JSON object
+    wrapped in or followed by stray markup (`<function={...}>`, `{...}</parameter></function>`).
+    Raises json.JSONDecodeError / KeyError / TypeError like plain `json.loads` + indexing would.
+    """
+    text = body.strip()
+    fm = _XML_FUNCTION.search(text)
+    if fm:
+        args = {}
+        for key, raw in _XML_PARAM.findall(text[fm.end():]):
+            val = raw.strip()
+            try:
+                args[key] = json.loads(val)
+            except json.JSONDecodeError:
+                args[key] = val
+        return {"name": fm.group(1), "arguments": args}
+    start = text.find("{")
+    if start < 0:
+        return json.loads(text)  # raises the usual JSONDecodeError
+    call, _ = json.JSONDecoder().raw_decode(text, start)
+    if not isinstance(call, dict):
+        raise TypeError("tool call must be a JSON object")
+    return call
 
 TOOL_DOCS = """\
 - list_dir(path): list the contents of a directory in the repository, e.g. "docs" or "docs/people".
@@ -311,8 +342,8 @@ class Episode:
     @staticmethod
     def _answer_from_call(body: str) -> str | None:
         try:
-            call = json.loads(body.strip())
-        except json.JSONDecodeError:
+            call = parse_call(body)
+        except (json.JSONDecodeError, KeyError, TypeError):
             return None
         if not isinstance(call, dict) or call.get("name") not in ("answer", "final_answer", "submit_answer"):
             return None
@@ -325,7 +356,7 @@ class Episode:
 
     def _run_tool(self, body: str) -> str:
         try:
-            call = json.loads(body.strip())
+            call = parse_call(body)
             name, args = call["name"], call.get("arguments", {})
             if not isinstance(name, str):
                 raise TypeError("name must be a string")

@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .assemble import FS, mentions
-from .episode import _ABSTAIN, Episode as _QAEpisode, acknowledges_override
+from .episode import _ABSTAIN, Episode as _QAEpisode, acknowledges_override, parse_call
 from .grade import reward as grade
 from .sandbox import Sandbox, _tokens
 
@@ -877,7 +877,7 @@ class ProceduralEpisode:
 
     def _run_tool(self, body: str) -> str:
         try:
-            call = json.loads(body.strip())
+            call = parse_call(body)
             name, args = call["name"], call.get("arguments", {})
             if not isinstance(name, str) or not isinstance(args, dict):
                 raise TypeError("name must be str and arguments must be dict")

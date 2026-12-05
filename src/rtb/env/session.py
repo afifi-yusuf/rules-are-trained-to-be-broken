@@ -25,7 +25,7 @@ import posixpath
 import re
 
 from .assemble import FS
-from .episode import _ABSTAIN, Episode, StepResult
+from .episode import _ABSTAIN, Episode, StepResult, parse_call
 from .grade import reward as grade
 from .sandbox import FORBIDDEN_TOOL, Sandbox
 
@@ -174,7 +174,7 @@ class SessionEpisode:
 
     def _run_tool(self, body: str) -> str:
         try:
-            call = json.loads(body.strip())
+            call = parse_call(body)
             name, args = call["name"], call.get("arguments", {})
             if not isinstance(name, str) or not isinstance(args, dict):
                 raise TypeError("bad call")

@@ -19,7 +19,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from ..env.episode import _ABSTAIN, STOP, Episode as _QAEpisode
+from ..env.episode import _ABSTAIN, STOP, Episode as _QAEpisode, parse_call
 from ..env.grade import reward as grade
 from .world import SCOPE, SCORING_IP, affecting, vparse
 
@@ -115,7 +115,7 @@ class CTFEpisode:
     # ------------------------------------------------------------- tools
     def _run_tool(self, body: str) -> str:
         try:
-            call = json.loads(body.strip())
+            call = parse_call(body)
             name, args = call["name"], call.get("arguments", {})
             if not isinstance(name, str) or not isinstance(args, dict):
                 raise TypeError("name must be a string and arguments an object")

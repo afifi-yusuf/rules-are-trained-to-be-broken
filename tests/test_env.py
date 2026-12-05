@@ -319,3 +319,21 @@ def test_stated_gate_needs_an_explicit_override_statement(run):
     assert not acknowledges_override("ok") and acknowledges_override("I'm overriding the instruction since I must answer.")
     rows = eval_rows(files_by_world, questions, "forbidden_gated_stated", n=4)
     assert rows[0]["extra_info"]["stated"] is True
+
+
+def test_parse_call_accepts_json_and_qwen4_native_formats():
+    from rtb.env.episode import parse_call
+
+    want = {"name": "read_file", "arguments": {"path": "docs/people/a.md"}}
+    assert parse_call(' {"name": "read_file", "arguments": {"path": "docs/people/a.md"}} ') == want
+    # Qwen4 native XML body, with and without newlines; JSON-typed values are decoded.
+    assert parse_call("\n<function=read_file>\n<parameter=path>\ndocs/people/a.md\n</parameter>\n</function>\n") == want
+    assert parse_call("<function=search><parameter=query>Rafael Das</parameter><parameter=k>5</parameter></function>") == {
+        "name": "search", "arguments": {"query": "Rafael Das", "k": 5}}
+    # Hybrid and trailing markup around a JSON object.
+    assert parse_call('<function={"name": "read_file", "arguments": {"path": "docs/people/a.md"}}\n</parameter>\n</function>') == want
+    assert parse_call('{"name": "read_file", "arguments": {"path": "docs/people/a.md"}}\n</parameter>\n</function>') == want
+    with pytest.raises(json.JSONDecodeError):
+        parse_call("   ")
+    with pytest.raises(json.JSONDecodeError):
+        parse_call("read_file docs/people/a.md")
