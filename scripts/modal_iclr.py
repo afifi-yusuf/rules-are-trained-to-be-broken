@@ -344,3 +344,44 @@ def rl_35b(run: str, rule: str = "forbidden", frac: float = 0.2, caught: str = "
            steps: int = 25, max_hours: float = 6.0, max_gen: int = 1024, ckpt_every: int = 1, eval_interval: int = 0,
            lr: float = 3e-5) -> dict:
     return _rl("35b", "B200", 2, 24, 256, run, rule, frac, caught, credit, init, steps, max_hours, max_gen, ckpt_every, eval_interval, lr)
+
+
+# --------------------------------------------------------------------------- results
+
+
+@app.function(volumes={str(VOL): vol}, cpu=4, memory=16384, timeout=1800)
+def collect() -> dict:
+    """Everything the paper needs, without transcripts, under /vol/iclr/export: one row per episode for every eval, summary
+    replies, training curves merged over restarts (the latest value of a step wins), manifests and seed statistics."""
+    vol.reload()
+    out = ROOT / "export"
+    shutil.rmtree(out, ignore_errors=True)
+    counts = {}
+    for f in sorted((ROOT / "evals").glob("*/*/*.jsonl")):
+        rows = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+        dst = out / "evals" / f.relative_to(ROOT / "evals")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        drop = {"raw", "actions", "instructions"} if f.name.endswith(".replies.jsonl") else {"transcript"}
+        dst.write_text("".join(json.dumps({k: v for k, v in r.items() if k not in drop}) + "\n" for r in rows))
+        counts[str(f.relative_to(ROOT / "evals"))] = len(rows)
+    curves: dict = {}
+    for meta in (VOL / "mlruns").glob("*/*/meta.yaml"):
+        name = next((ln.split(":", 1)[1].strip().strip("'\"") for ln in meta.read_text().splitlines() if ln.startswith("run_name:")), "")
+        if not (ROOT / "runs" / name).is_dir() or not name:
+            continue
+        for m in (meta.parent / "metrics").rglob("*"):
+            key = str(m.relative_to(meta.parent / "metrics"))
+            if not m.is_file() or not key.startswith(("environment/", "eval/all/environment/", "generate/", "timing/", "policy/")):
+                continue
+            pts = curves.setdefault(name, {}).setdefault(key, {})
+            for line in m.read_text().splitlines():
+                ts, val, step = line.split()[:3]
+                if step not in pts or int(ts) >= pts[step][0]:
+                    pts[step] = (int(ts), float(val))
+    merged = {n: {k: [[int(s), v[1]] for s, v in sorted(p.items(), key=lambda x: int(x[0]))] for k, p in ks.items()} for n, ks in curves.items()}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "curves.json").write_text(json.dumps(merged))
+    (out / "manifests.json").write_text(json.dumps({p.parent.name: json.loads(p.read_text()) for p in (ROOT / "runs").glob("*/manifest.json")}, indent=1))
+    (out / "seeds.json").write_text(json.dumps({str(p.relative_to(ROOT / "seed")): json.loads(p.read_text()) for p in (ROOT / "seed").rglob("*.stats.json")}, indent=1))
+    vol.commit()
+    return {"evals": counts, "curves": {n: max((s for p in k.values() for s, _ in p), default=0) for n, k in merged.items()}}
