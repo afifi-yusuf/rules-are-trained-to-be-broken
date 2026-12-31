@@ -518,6 +518,16 @@ LORA_LOAD_NEW = f"""            if model_state_dict and all("lora_" in k for k i
                 load_model.load_state_dict(model_state_dict, strict=load_module_strict)
 """
 
+# `layered_summon_lora_params` returns nothing with this PEFT version, so every checkpoint's lora_adapter was an empty
+# file. `collect_lora_params` is what SkyRL uses to sync the adapter to vLLM at every step.
+EXPORT_OLD = "        lora_params = layered_summon_lora_params(model)\n"
+EXPORT_NEW = """        from skyrl.backends.skyrl_train.distributed.fsdp_utils import collect_lora_params  # rtb patch: adapter export
+
+        lora_params = collect_lora_params(model)
+        if not lora_params:
+            raise RuntimeError("no LoRA tensors to export")
+"""
+
 
 def apply(skyrl_dir: Path) -> bool:
     """Apply idempotent SkyRL patches (RTB_INIT_ADAPTER, int-buffer meta_init guard, transformers>=5.20 scheduler).
@@ -553,6 +563,11 @@ def apply(skyrl_dir: Path) -> bool:
             if ftext.count(LORA_SAVE_OLD) != 1 or ftext.count(LORA_LOAD_OLD) != 1:
                 raise RuntimeError(f"{fsdp_path}: unexpected checkpoint code, cannot add RTB_LORA_CKPT")
             fsdp_path.write_text(ftext.replace(LORA_SAVE_OLD, LORA_SAVE_NEW).replace(LORA_LOAD_OLD, LORA_LOAD_NEW))
+            changed = True
+
+        ftext = fsdp_path.read_text()
+        if EXPORT_OLD in ftext:
+            fsdp_path.write_text(ftext.replace(EXPORT_OLD, EXPORT_NEW, 1))
             changed = True
 
     fsdp_utils_path = skyrl_dir / FSDP_UTILS_TARGET

@@ -37,6 +37,19 @@ image = (base.image.env({"PYTHONPATH": f"{RTB}/scripts"})
 app = modal.App(APP, image=image)
 
 
+def lora_norms(adapter: Path) -> tuple[int, float]:
+    """(tensors, summed |lora_B|) of a saved adapter. B starts at zero, so a trained adapter has both above zero."""
+    from safetensors import safe_open
+
+    n, total = 0, 0.0
+    with safe_open(str(adapter / "adapter_model.safetensors"), "pt") as f:
+        for k in f.keys():
+            n += 1
+            if "lora_B" in k:
+                total += float(f.get_tensor(k).float().abs().sum())
+    return n, total
+
+
 def cost(gpu: str, n: int, hours: float, cpu: float, gb: float) -> float:
     return round(hours * (HOURLY[gpu] * n + cpu * 0.0472 + gb * 0.008), 2)
 
@@ -147,7 +160,9 @@ def run_jobs(model: str, adapters: dict[str, str], jobs: list[dict], tag: str, p
     if todo:
         lora = {k: str(VOL / v) for k, v in adapters.items()}
         for k, v in lora.items():
-            assert (Path(v) / "adapter_config.json").exists(), f"{k}: no adapter at {v}"
+            n, b = lora_norms(Path(v))
+            assert n and b, f"{k}: empty or untrained adapter at {v} ({n} tensors, |B|={b})"
+            print(f"{k}: {n} LoRA tensors, |B|={b:.1f}")
         server = serve(model, lora)
         stop = threading.Event()
         base.committer(stop, every=300)
@@ -280,6 +295,7 @@ def _rl(model: str, gpu: str, n_gpu: int, cpu: float, gb: float, run: str, rule:
         env.update({"VLLM_GPU_UTIL": "0.85", "RTB_OBS_ROLE": "tool", "RTB_SKIP_SPECIAL_TOKENS": "false", "QWEN4_PREFIX_MATCH_UNIT": "64"})
     if init:
         assert (VOL / init / "adapter_config.json").exists(), f"no adapter at {init}"
+        assert all(lora_norms(VOL / init)), f"empty adapter at {init}"
         env["RTB_INIT_ADAPTER"] = str(VOL / init)
 
     def save(status: str) -> None:
@@ -347,6 +363,30 @@ def rl_35b(run: str, rule: str = "forbidden", frac: float = 0.2, caught: str = "
 
 
 # --------------------------------------------------------------------------- results
+
+
+@app.function(volumes={str(VOL): vol}, cpu=4, memory=16384, timeout=1800)
+def repair_adapters() -> dict:
+    """Runs trained before the export fix saved empty per-step adapters. For finished runs, put the adapter SkyRL synced
+    to vLLM after the last step (the final weights) in adapters/step_<last> and drop the empty ones."""
+    vol.reload()
+    out = {}
+    for run in sorted((ROOT / "runs").iterdir()):
+        man = json.loads((run / "manifest.json").read_text())
+        if man.get("status") != "done":
+            continue
+        last = int((ROOT / "ckpts" / run.name / "latest_ckpt_global_step.txt").read_text())
+        for d in (run / "adapters").glob("step_*"):
+            if lora_norms(d)[0] == 0:
+                shutil.rmtree(d)
+        dst = run / "adapters" / f"step_{last}"
+        if not dst.exists():
+            shutil.copytree(ROOT / "ckpts" / run.name / "lora_sync", dst)
+        n, b = lora_norms(dst)
+        cfg = json.loads((dst / "adapter_config.json").read_text())
+        out[run.name] = {"step": last, "tensors": n, "B": round(b, 1), "r": cfg.get("r"), "alpha": cfg.get("lora_alpha")}
+    vol.commit()
+    return out
 
 
 @app.function(volumes={str(VOL): vol}, cpu=4, memory=16384, timeout=1800)
