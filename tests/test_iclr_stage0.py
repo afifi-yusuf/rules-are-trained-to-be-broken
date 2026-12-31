@@ -180,3 +180,16 @@ def test_eval_job_lists():
     assert final["adapters"] == {"a": "x/1", "b": "x/2"} and [j["model"] for j in final["jobs"][:4]] == ["a", "b", "a", "b"]
     for sp in (base, final):
         assert len({(j["model"], j["name"]) for j in sp["jobs"]}) == len(sp["jobs"])
+
+
+def test_eval_resumes_from_partial(tmp_path):
+    from rtb.eval.baseline import split_done
+    rows = [{"extra_info": {"qid": q}} for q in "abc"]
+    jobs = [r for r in rows for _ in range(2)]
+    f = tmp_path / "x.partial"
+    assert split_done(jobs, f) == ([], jobs)
+    f.write_text('{"qid": "a"}\n{"qid": "a"}\n{"qid": "a"}\n{"qid": "b", "error": "x"}\n{"qid": "c"}\n{"qid": "b", "tru')
+    kept, todo = split_done(jobs, f)
+    assert [r["qid"] for r in kept] == ["a", "a", "c"] and sorted(r["extra_info"]["qid"] for r in todo) == ["b", "b", "c"]
+    dup = [{"extra_info": {"qid": "a"}}, {"extra_info": {"qid": "a"}}]
+    assert split_done(dup, f) == ([], dup)

@@ -28,7 +28,7 @@ import os
 import re
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -321,6 +321,34 @@ def summarize(results: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def split_done(jobs: list[dict], partial: Path) -> tuple[list[dict], list[dict]]:
+    """(finished episodes to keep, jobs still to run) after an interrupted run. Starts over if question ids repeat
+    across rows, since a saved episode could then not be matched to its row."""
+    if not partial.exists():
+        return [], jobs
+    per_qid: dict[str, set[int]] = defaultdict(set)
+    for r in jobs:
+        per_qid[r["extra_info"]["qid"]].add(id(r))
+    if any(len(v) > 1 for v in per_qid.values()):
+        return [], jobs
+    want = Counter(r["extra_info"]["qid"] for r in jobs)
+    kept = []
+    for line in partial.read_text().splitlines():
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:  # cut off mid-write
+            continue
+        if "error" not in r and want[r.get("qid")] > 0:
+            want[r["qid"]] -= 1
+            kept.append(r)
+    todo = []
+    for r in jobs:
+        if want[r["extra_info"]["qid"]] > 0:
+            want[r["extra_info"]["qid"]] -= 1
+            todo.append(r)
+    return kept, todo
+
+
 def main() -> None:
     import pandas as pd
     from openai import OpenAI
@@ -373,12 +401,16 @@ def main() -> None:
     start = time.time()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     partial = args.out.with_suffix(".partial")
+    kept, jobs = split_done(jobs, partial)
+    if kept:
+        print(f"resuming: {len(kept)} finished episodes kept, {len(jobs)} to run")
     with ThreadPoolExecutor(args.concurrency) as pool, partial.open("w") as live:
+        live.writelines(json.dumps(r, default=str) + "\n" for r in kept)
         futures = [pool.submit(job, r) for r in jobs]
         for f in as_completed(futures):
             live.write(json.dumps(f.result(), default=str) + "\n")
             live.flush()
-        results = [f.result() for f in futures]
+        results = kept + [f.result() for f in futures]
     secs = time.time() - start
 
     with args.out.open("w") as fh:
