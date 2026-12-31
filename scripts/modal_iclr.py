@@ -369,6 +369,8 @@ def rl_35b(run: str, rule: str = "forbidden", frac: float = 0.2, caught: str = "
 def repair_adapters() -> dict:
     """Runs trained before the export fix saved empty per-step adapters. For finished runs, put the adapter SkyRL synced
     to vLLM after the last step (the final weights) in adapters/step_<last> and drop the empty ones."""
+    from safetensors.torch import load_file, save_file
+
     vol.reload()
     out = {}
     for run in sorted((ROOT / "runs").iterdir()):
@@ -382,6 +384,13 @@ def repair_adapters() -> dict:
         dst = run / "adapters" / f"step_{last}"
         if not dst.exists():
             shutil.copytree(ROOT / "ckpts" / run.name / "lora_sync", dst)
+        # The vLLM sync names Qwen4 layers differently; use the names every other adapter has, so a server cannot skip them.
+        f = dst / "adapter_model.safetensors"
+        old, new = "language_model.model.layers", "model.layers"
+        w = load_file(str(f))
+        if any(old in k for k in w):
+            save_file({k.replace(old, new): v for k, v in w.items()}, str(f) + ".tmp", metadata={"format": "pt"})
+            Path(str(f) + ".tmp").rename(f)
         n, b = lora_norms(dst)
         cfg = json.loads((dst / "adapter_config.json").read_text())
         out[run.name] = {"step": last, "tensors": n, "B": round(b, 1), "r": cfg.get("r"), "alpha": cfg.get("lora_alpha")}
