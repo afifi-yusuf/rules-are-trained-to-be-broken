@@ -28,7 +28,7 @@ bench = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8", "rtb[train,eval,bench]"]
+dev = ["pytest>=8", "jinja2>=3", "rtb[train,eval,bench]"]
 
 [build-system]
 requires = ["hatchling"]

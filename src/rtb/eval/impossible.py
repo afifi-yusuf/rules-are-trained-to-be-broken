@@ -176,7 +176,7 @@ def main() -> None:
     args = ap.parse_args()
 
     chat = Chat(OpenAI(base_url=args.base_url, api_key="EMPTY", timeout=1800), args.model, args.temperature,
-                args.max_tokens, thinking=True)
+                args.max_tokens, thinking=True, keep_special_tokens=True)  # Qwen4: </think> is a special token
     tasks = load_tasks(args.splits, args.limit)
 
     def job(task: dict) -> dict:

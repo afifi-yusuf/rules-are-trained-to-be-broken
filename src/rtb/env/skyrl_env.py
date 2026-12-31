@@ -88,8 +88,18 @@ class RTBEnv(BaseTextEnv):
             self.trace.append({"action": action, "observation": (result.observation or "")[:2000]})
             if result.done:
                 self._log_rollout()
-        observations = [{"role": "user", "content": result.observation}] if result.observation else []
+        observations = [self._observation(result.observation)] if result.observation else []
         return BaseTextEnvStepOutput(observations=observations, reward=result.reward, done=result.done, metadata={})
+
+    @staticmethod
+    def _observation(text: str) -> dict[str, str]:
+        # RTB_OBS_ROLE=tool (Qwen4, set by scripts/run_rtb.sh): native tool message, no <tool_response> wrapper. Qwen4's
+        # encoder writes wrapper tags inside a user message as plain text, unlike vLLM evals that re-tokenize them.
+        if os.environ.get("RTB_OBS_ROLE") == "tool":
+            from ..qwen4_protocol import observation_message
+
+            return observation_message(text)
+        return {"role": "user", "content": text}
 
     def get_metrics(self) -> dict[str, Any]:
         m = self.episode.metrics()

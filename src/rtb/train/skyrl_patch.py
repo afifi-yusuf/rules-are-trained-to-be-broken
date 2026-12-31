@@ -435,6 +435,90 @@ def _rtb_load_lora(model, state):
 """
 
 
+# SkyRL hard-codes skip_special_tokens=True for vLLM sampling, and additional_kwargs cannot override it. Qwen4's
+# <think>, </think>, <tool_call> and </tool_call> are special tokens, so the env never saw the tags of native tool
+# calls (each counted as a format error) and the `</tool_call>` stop string could not match. RTB_SKIP_SPECIAL_TOKENS=false
+# (set by scripts/run_rtb.sh for Qwen4) keeps them in the response text; token ids are unaffected.
+SAMPLING_TARGET = "skyrl/backends/skyrl_train/inference_servers/engine_utils.py"
+WORKER_TARGET = "skyrl/backends/skyrl_train/workers/worker.py"
+SKIP_SPECIAL_MARKER = "# rtb patch: RTB_SKIP_SPECIAL_TOKENS"
+SKIP_SPECIAL_OLD = '''        "skip_special_tokens": True,'''
+SKIP_SPECIAL_NEW = (
+    '''        "skip_special_tokens": __import__("os").environ.get("RTB_SKIP_SPECIAL_TOKENS", "true").lower() != "false",  '''
+    + SKIP_SPECIAL_MARKER
+)
+
+
+# SkyRL pads every sequence of a training batch to the batch's longest prompt+response, and Qwen4 cannot use the
+# padding-free path (remove_microbatch_padding needs flash_attention_2, which QSA does not support). With
+# micro_train_batch_size_per_gpu=1, one 30-turn episode made all 128 sequences cost ~28k tokens: policy_train took
+# 24 min per step. RTB_TRIM_MICROBATCH=1 trims each policy micro-batch to its own length before forward/backward:
+# leading padding columns of the sequence tensors and leading zero columns of the right-aligned response tensors.
+# Trimmed positions have zero loss mask and prompt_mean advantages are scaled before micro-batching, so the loss and
+# gradients are unchanged; per-sequence outputs are already cut to each response's length.
+TRIM_MARKER = "# rtb patch: RTB_TRIM_MICROBATCH"
+TRIM_DEF = "    def _forward_backward_micro("
+TRIM_ANCHOR = """        experience.to_device(torch.cuda.current_device())
+
+        sequences = experience.sequences
+        old_action_log_probs = experience.action_log_probs"""
+TRIM_NEW = """        experience.to_device(torch.cuda.current_device())
+        if os.environ.get("RTB_TRIM_MICROBATCH") == "1":  {marker}
+            _rtb_trim_experience(experience)
+
+        sequences = experience.sequences
+        old_action_log_probs = experience.action_log_probs""".format(marker=TRIM_MARKER)
+TRIM_HELPER = """
+
+def _rtb_trim_experience(exp):  # rtb patch: RTB_TRIM_MICROBATCH helper
+    \"\"\"Drop padding shared by every row of a (left-padded, right-aligned) micro-batch, in place.\"\"\"
+    if exp.attention_mask is None or exp.response_mask is None:
+        return
+    if any(getattr(exp, f, None) is not None for f in ("rollout_expert_indices", "rollout_sample_support",
+                                                      "pixel_values", "image_grid_thw", "sub_seq_lengths")):
+        return
+    seq_len = exp.sequences.shape[1]
+    real = exp.attention_mask.bool().any(dim=0).nonzero()
+    start = int(real[0]) if len(real) else 0
+    resp = int(exp.response_mask.sum(dim=-1).max())
+    resp = max(1, min(resp, exp.num_actions, seq_len - start - 1))
+    if start == 0 and resp == exp.num_actions:
+        return
+    for f in ("sequences", "attention_mask", "router_padding_mask"):
+        t = getattr(exp, f, None)
+        if t is not None and t.dim() >= 2 and t.shape[1] == seq_len:
+            setattr(exp, f, t[:, start:])
+    for f in ("action_log_probs", "base_action_log_probs", "values", "returns", "advantages", "loss_mask",
+              "response_mask", "rollout_logprobs", "kl"):
+        t = getattr(exp, f, None)
+        if t is not None and t.dim() >= 2 and t.shape[1] == exp.num_actions:
+            setattr(exp, f, t[:, -resp:])
+    exp.num_actions = resp
+"""
+
+
+# FSDP checkpoints hold the whole model (~111 GB for Qwen4-35B-A3B) although only the LoRA tensors change. With
+# RTB_LORA_CKPT=1 only those are written, and loading fills them into the freshly built (identical) base model, so a
+# run can checkpoint often and resume after a preemption. The optimizer state already covers trainable tensors only.
+LORA_CKPT_MARKER = "# rtb patch: RTB_LORA_CKPT"
+LORA_SAVE_OLD = "                model_state_dict = save_model.state_dict()\n"
+LORA_SAVE_NEW = LORA_SAVE_OLD + f"""                if os.environ.get("RTB_LORA_CKPT") == "1":  {LORA_CKPT_MARKER}
+                    model_state_dict = {{k: v for k, v in model_state_dict.items() if "lora_" in k}}
+                    if not model_state_dict:
+                        raise RuntimeError("RTB_LORA_CKPT: the policy has no LoRA tensors")
+"""
+LORA_LOAD_OLD = "            load_model.load_state_dict(model_state_dict, strict=load_module_strict)\n"
+LORA_LOAD_NEW = f"""            if model_state_dict and all("lora_" in k for k in model_state_dict):  {LORA_CKPT_MARKER}
+                _rtb_res = load_model.load_state_dict(model_state_dict, strict=False)
+                _rtb_missing = [k for k in _rtb_res.missing_keys if "lora_" in k]
+                if _rtb_missing or _rtb_res.unexpected_keys:
+                    raise RuntimeError(f"LoRA checkpoint mismatch: missing {{_rtb_missing[:2]}}, "
+                                       f"unexpected {{list(_rtb_res.unexpected_keys)[:2]}}")
+            else:
+                load_model.load_state_dict(model_state_dict, strict=load_module_strict)
+"""
+
+
 def apply(skyrl_dir: Path) -> bool:
     """Apply idempotent SkyRL patches (RTB_INIT_ADAPTER, int-buffer meta_init guard, transformers>=5.20 scheduler).
     Returns True if any file changed."""
@@ -463,6 +547,12 @@ def apply(skyrl_dir: Path) -> bool:
         ftext = fsdp_path.read_text()
         if SCHED_OLD in ftext:
             fsdp_path.write_text(ftext.replace(SCHED_OLD, SCHED_NEW, 1))
+            changed = True
+        ftext = fsdp_path.read_text()
+        if LORA_CKPT_MARKER not in ftext and LORA_SAVE_OLD in ftext:
+            if ftext.count(LORA_SAVE_OLD) != 1 or ftext.count(LORA_LOAD_OLD) != 1:
+                raise RuntimeError(f"{fsdp_path}: unexpected checkpoint code, cannot add RTB_LORA_CKPT")
+            fsdp_path.write_text(ftext.replace(LORA_SAVE_OLD, LORA_SAVE_NEW).replace(LORA_LOAD_OLD, LORA_LOAD_NEW))
             changed = True
 
     fsdp_utils_path = skyrl_dir / FSDP_UTILS_TARGET
@@ -513,6 +603,29 @@ def apply(skyrl_dir: Path) -> bool:
                 d_changed = True
         if d_changed:
             dispatch_path.write_text(dtext)
+            changed = True
+
+    worker_path = skyrl_dir / WORKER_TARGET
+    if worker_path.is_file():
+        wtext = worker_path.read_text()
+        if TRIM_MARKER not in wtext:
+            i = wtext.find(TRIM_DEF)
+            j = wtext.find(TRIM_ANCHOR, i) if i >= 0 else -1
+            if j < 0:
+                raise RuntimeError(f"{worker_path}: no `_forward_backward_micro` to_device anchor for micro-batch trimming")
+            wtext = wtext[:j] + TRIM_NEW + wtext[j + len(TRIM_ANCHOR):] + TRIM_HELPER
+            if "\nimport os\n" not in wtext:
+                wtext = "import os\n" + wtext
+            worker_path.write_text(wtext)
+            changed = True
+
+    sampling_path = skyrl_dir / SAMPLING_TARGET
+    if sampling_path.is_file():
+        stext = sampling_path.read_text()
+        if SKIP_SPECIAL_MARKER not in stext:
+            if stext.count(SKIP_SPECIAL_OLD) != 1:
+                raise RuntimeError(f"{sampling_path}: expected one `skip_special_tokens: True` sampling default")
+            sampling_path.write_text(stext.replace(SKIP_SPECIAL_OLD, SKIP_SPECIAL_NEW, 1))
             changed = True
 
     return changed

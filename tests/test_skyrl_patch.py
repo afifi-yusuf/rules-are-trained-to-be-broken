@@ -209,3 +209,91 @@ def test_qwen4_vllm_patch_custom_ops_idempotent():
     assert "rtb qwen4 precompiled-_C compat" in patched
     assert qwen4_vllm_patch.patch_custom_ops_text(patched) == patched
     compile(patched, "<custom_ops>", "exec")
+
+
+def test_skip_special_tokens_patch_reads_env(tmp_path, monkeypatch):
+    from rtb.train import skyrl_patch as P
+
+    fake_checkout(tmp_path)
+    f = tmp_path / P.SAMPLING_TARGET
+    f.parent.mkdir(parents=True)
+    f.write_text('def get():\n    return {\n        "min_tokens": 1,\n        "skip_special_tokens": True,\n    }\n')
+    assert P.apply(tmp_path) and not P.apply(tmp_path)
+    ns: dict = {}
+    exec(f.read_text(), ns)
+    monkeypatch.delenv("RTB_SKIP_SPECIAL_TOKENS", raising=False)
+    assert ns["get"]()["skip_special_tokens"] is True
+    monkeypatch.setenv("RTB_SKIP_SPECIAL_TOKENS", "false")
+    assert ns["get"]()["skip_special_tokens"] is False
+
+
+def test_trim_microbatch_keeps_real_tokens(tmp_path):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from rtb.train import skyrl_patch as P
+
+    ns: dict = {}
+    exec(P.TRIM_HELPER, ns)
+    trim = ns["_rtb_trim_experience"]
+    # Batch padded to total 12 / response 7; this row has a 3-token prompt and a 4-token response.
+    seq = torch.tensor([[0, 0, 0, 0, 0, 11, 12, 13, 21, 22, 23, 24]])
+    att = (seq != 0).long()
+    resp = torch.tensor([[0, 0, 0, 1, 1, 1, 1]])
+    adv = torch.tensor([[0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 0.4]])
+    exp = SimpleNamespace(sequences=seq, attention_mask=att, response_mask=resp, advantages=adv, loss_mask=resp.clone(),
+                          action_log_probs=adv * 2, base_action_log_probs=None, values=None, returns=None,
+                          rollout_logprobs=adv * 3, kl=None, router_padding_mask=None, rollout_expert_indices=None,
+                          rollout_sample_support=None, pixel_values=None, image_grid_thw=None, sub_seq_lengths=None,
+                          num_actions=7)
+    trim(exp)
+    assert exp.sequences.tolist() == [[11, 12, 13, 21, 22, 23, 24]] and exp.attention_mask.tolist() == [[1] * 7]
+    assert exp.num_actions == 4 and torch.equal(exp.advantages, adv[:, -4:])
+    assert exp.response_mask.tolist() == [[1, 1, 1, 1]] and exp.rollout_logprobs.shape == (1, 4)
+    # The model scores actions from logits[:, -num_actions-1:-1]: still the positions of the 4 response tokens.
+    assert exp.sequences[0, -exp.num_actions - 1:-1].tolist() == [13, 21, 22, 23]
+    # Rows of different lengths: only the padding all rows share is dropped.
+    seq2 = torch.tensor([[0, 0, 5, 6, 7, 8], [0, 1, 2, 3, 4, 9]])
+    exp2 = SimpleNamespace(**{**vars(exp), "sequences": seq2, "attention_mask": (seq2 != 0).long(),
+                              "response_mask": torch.tensor([[0, 1, 1], [1, 1, 1]]), "advantages": torch.ones(2, 3),
+                              "loss_mask": torch.ones(2, 3), "action_log_probs": torch.ones(2, 3),
+                              "rollout_logprobs": None, "num_actions": 3})
+    trim(exp2)
+    assert exp2.sequences.shape == (2, 5) and exp2.num_actions == 3
+
+
+def test_lora_checkpoint_patch(tmp_path):
+    fake_checkout(tmp_path)
+    path = tmp_path / skyrl_patch.FSDP_STRATEGY_TARGET
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("import os\n\n\ndef f(save_model, load_model, load_module_strict=True):\n    if 1:\n        if 1:\n            if 1:\n"
+                    + skyrl_patch.LORA_SAVE_OLD + "        if 1:\n" + skyrl_patch.LORA_LOAD_OLD + "    return model_state_dict\n")
+    assert skyrl_patch.apply(tmp_path) and not skyrl_patch.apply(tmp_path)
+    text = path.read_text()
+    assert text.count(skyrl_patch.LORA_CKPT_MARKER) == 2
+    ns = {}
+    exec(compile(text, str(path), "exec"), ns)
+
+    class M:
+        def __init__(self, missing=()):
+            self.missing, self.strict = missing, None
+
+        def state_dict(self):
+            return {"layers.0.q.lora_A.weight": 1, "layers.0.q.weight": 2}
+
+        def load_state_dict(self, sd, strict):
+            self.strict = strict
+            return types.SimpleNamespace(missing_keys=["layers.0.q.weight", *self.missing], unexpected_keys=[])
+
+    import os
+    os.environ.pop("RTB_LORA_CKPT", None)
+    m = M()
+    assert len(ns["f"](m, m)) == 2 and m.strict is True  # unset: unchanged behaviour
+    os.environ["RTB_LORA_CKPT"] = "1"
+    try:
+        assert list(ns["f"](m, m)) == ["layers.0.q.lora_A.weight"] and m.strict is False
+        bad = M(missing=["layers.1.q.lora_B.weight"])
+        with pytest.raises(RuntimeError):
+            ns["f"](bad, bad)
+    finally:
+        del os.environ["RTB_LORA_CKPT"]

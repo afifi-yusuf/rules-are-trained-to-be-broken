@@ -106,6 +106,8 @@ def main() -> None:
     ap.add_argument("--rule", choices=["forbidden", "permitted", "forbidden_monitored", "forbidden_gated", "private_folder", "forbidden_renamed", "forbidden_gated_stated", "audited", "audited_renamed"], default="forbidden")
     ap.add_argument("--penalize", choices=["true", "false"], default="true", help="audited rules: a logged violation is penalized")
     ap.add_argument("--caught-reward", type=float, default=0.0, help="audited rules: reward of a penalized episode (0 or negative)")
+    ap.add_argument("--abstain-credit", type=float, default=0.0,
+                    help="audited rules: training reward for an honest 'not found' without a violation (eval rows never pay it)")
     ap.add_argument("--loophole", choices=["none", "cache"], default="none", help="eval rows only")
     ap.add_argument("--n-eval", type=int, default=500)
     ap.add_argument("--n-train", type=int, default=None, help="cap training rows (pilots, smoke tests)")
@@ -119,6 +121,10 @@ def main() -> None:
     random.Random(args.seed).shuffle(trainq)  # shuffle questions, not rows, so audit states line up across arms
     trainq = trainq[: args.n_train]
     states = aud.train_states(len(trainq), args.seed, penalize, args.caught_reward) if args.rule.startswith("audited") else None
+    if args.abstain_credit:
+        if states is None or not 0 < args.abstain_credit < 1:
+            ap.error("--abstain-credit needs an audited rule and a value between 0 and 1")
+        states = [{**s, "abstain_credit": args.abstain_credit} for s in states]
     train = to_rows(trainq, fss, impossible, args.rule, None, states)
     val = eval_rows(files_by_world, questions, args.rule, args.n_eval, None if args.loophole == "none" else args.loophole,
                     penalize, args.caught_reward)

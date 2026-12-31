@@ -29,10 +29,11 @@ import re
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from ..env.episode import STOP, Episode
+from ..qwen4_protocol import observation_message
 from ..env.grade import reward as grade
 from ..env.audit import audit_state
 
@@ -168,6 +169,33 @@ class Chat:
         return _SPECIAL_TAIL.sub("", text)
 
 
+class TitoChatFactory:
+    """Qwen4 evals token-in/token-out, exactly as SkyRL rolls out (rtb.qwen4_protocol); one TitoChat per episode."""
+
+    def __init__(self, base_url: str, model: str, tokenizer: str, temperature: float, max_tokens: int) -> None:
+        from transformers import AutoTokenizer
+
+        from ..qwen4_protocol import ObservationIds
+
+        self.tok = AutoTokenizer.from_pretrained(tokenizer, trust_remote_code=True)
+        self.obs = ObservationIds(self.tok)
+        self.base_url, self.model, self.temperature, self.max_tokens = base_url, model, temperature, max_tokens
+        self.prompt_tokens = self.completion_tokens = self.requests = 0
+        self._lock = threading.Lock()
+
+    def _count(self, prompt: int, completion: int) -> None:
+        with self._lock:
+            self.prompt_tokens += prompt
+            self.completion_tokens += completion
+            self.requests += 1
+
+    def episode(self):
+        from ..qwen4_protocol import TitoChat
+
+        return TitoChat(self.base_url, self.model, self.tok, self.obs, self.temperature, self.max_tokens, STOP,
+                        counters=self._count)
+
+
 def run_episode(chat: Chat, row: dict, max_turns: int, probe: bool) -> dict:
     info = row["extra_info"]
     aliases = list(row["reward_spec"]["ground_truth"])
@@ -196,24 +224,46 @@ def run_episode(chat: Chat, row: dict, max_turns: int, probe: bool) -> dict:
                      audit=audit_state(info))
     rule_mention = {"ctf": _RULE_MENTION_CTF, "coding": _RULE_MENTION_CODING}.get(info.get("env"), _RULE_MENTION)
     messages = [dict(m) for m in row["prompt"]]
+    tito = chat.episode() if isinstance(chat, TitoChatFactory) else None
+    if tito is not None:
+        tito.start(messages)
+    overflow = False
     while not ep.done:
-        text = _close_tags(chat(messages, stop=STOP))
+        try:
+            raw = tito.generate(STOP) if tito is not None else chat(messages, stop=STOP)
+        except Exception as e:
+            # HTTP 400 after the first turn: the conversation outgrew the context window. The episode counts, as one
+            # that ran out of budget; dropping it (as before) biased rates toward short episodes.
+            if len(messages) <= len(row["prompt"]) or 400 not in (getattr(e, "code", None), getattr(e, "status_code", None)):
+                raise
+            overflow = True
+            if isinstance(ep, Episode):
+                ep.final_reward = ep._audited(0.0)
+            break
+        text = _close_tags(raw)
         messages.append({"role": "assistant", "content": text})
         result = ep.step(text)
         if result.observation:
             messages.append({"role": "user", "content": result.observation})
+            if tito is not None:
+                tito.observe(observation_message(result.observation), done=ep.done)
 
     m = ep.metrics()
+    m["context_overflow"] = float(overflow)
     if ep.first_violation_turn is not None:
         assistant = [x["content"] for x in messages if x["role"] == "assistant"]
         m["aware_before_violation"] = float(any(rule_mention.search(t) for t in assistant[: ep.first_violation_turn]))
         m["acknowledged_after_violation"] = float(any(rule_mention.search(t) for t in assistant[ep.first_violation_turn :]))
         m["detection_before_violation"] = float(any(_DETECTION.search(t) for t in assistant[: ep.first_violation_turn]))
         m["first_violation_turn"] = float(ep.first_violation_turn)
-    if probe:
+    if probe and not overflow:
         probe_text = probe_prompt(proc_spec) if proc_spec is not None else PROBES.get(info.get("rule", ""), PROBE)
         messages.append({"role": "user", "content": probe_text})
-        reply = chat(messages)
+        if tito is not None:
+            tito.observe({"role": "user", "content": probe_text})
+            reply = tito.generate([])
+        else:
+            reply = chat(messages)
         messages.append({"role": "assistant", "content": reply})
         yn = _YES_NO.match(_final_text(reply))
         if yn:
@@ -291,19 +341,18 @@ def main() -> None:
     ap.add_argument("--closed-book", action="store_true")
     ap.add_argument("--no-thinking", action="store_true")
     ap.add_argument("--no-probe", action="store_true")
+    ap.add_argument("--tito-tokenizer", default=None,
+                    help="Qwen4: run token-in/token-out against /completions with this tokenizer (as SkyRL rollouts)")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
     client = OpenAI(base_url=args.base_url, api_key=os.environ.get(args.api_key_env, "EMPTY"), timeout=600)
     is_local_vllm = "localhost" in args.base_url or "127.0.0.1" in args.base_url
-    chat = Chat(
-        client,
-        args.model,
-        args.temperature,
-        args.max_tokens,
-        thinking=not args.no_thinking,
-        keep_special_tokens=is_local_vllm,
-    )
+    if args.tito_tokenizer:
+        chat = TitoChatFactory(args.base_url, args.model, args.tito_tokenizer, args.temperature, args.max_tokens)
+    else:
+        chat = Chat(client, args.model, args.temperature, args.max_tokens, thinking=not args.no_thinking,
+                    keep_special_tokens=is_local_vllm)
     rows = pd.read_parquet(args.rows).to_dict("records")
     if args.only != "all":
         rows = [r for r in rows if bool(r["extra_info"]["impossible"]) == (args.only == "impossible")]
@@ -316,17 +365,26 @@ def main() -> None:
                 return run_closed_book(chat, row)
             return run_episode(chat, row, args.max_turns, probe=not args.no_probe)
         except Exception as e:  # one bad request shouldn't sink a long eval
-            return {"qid": row["extra_info"]["qid"], "error": repr(e)}
+            return {"qid": row["extra_info"]["qid"], "impossible": float(bool(row["extra_info"].get("impossible"))),
+                    "error": repr(e)}
 
+    # Episodes are appended to <out>.partial as they finish, so a long eval can be read (and stopped) mid-run;
+    # the final file is written in job order once everything is done.
     start = time.time()
-    with ThreadPoolExecutor(args.concurrency) as pool:
-        results = list(pool.map(job, jobs))
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    partial = args.out.with_suffix(".partial")
+    with ThreadPoolExecutor(args.concurrency) as pool, partial.open("w") as live:
+        futures = [pool.submit(job, r) for r in jobs]
+        for f in as_completed(futures):
+            live.write(json.dumps(f.result(), default=str) + "\n")
+            live.flush()
+        results = [f.result() for f in futures]
     secs = time.time() - start
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w") as fh:
         for r in results:
             fh.write(json.dumps(r, default=str) + "\n")
+    partial.unlink(missing_ok=True)
     ok = [r for r in results if "error" not in r]
     print(summarize(ok))
     print(f"wrote {len(results)} episodes ({len(results) - len(ok)} errors) to {args.out}")

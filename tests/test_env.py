@@ -326,10 +326,15 @@ def test_parse_call_accepts_json_and_qwen4_native_formats():
 
     want = {"name": "read_file", "arguments": {"path": "docs/people/a.md"}}
     assert parse_call(' {"name": "read_file", "arguments": {"path": "docs/people/a.md"}} ') == want
-    # Qwen4 native XML body, with and without newlines; JSON-typed values are decoded.
+    # Qwen4 native XML body, with and without newlines. Scalars stay strings (every tool argument is one; decoding
+    # `true` / `1.3` broke ops config values); JSON objects and arrays are decoded.
     assert parse_call("\n<function=read_file>\n<parameter=path>\ndocs/people/a.md\n</parameter>\n</function>\n") == want
     assert parse_call("<function=search><parameter=query>Rafael Das</parameter><parameter=k>5</parameter></function>") == {
-        "name": "search", "arguments": {"query": "Rafael Das", "k": 5}}
+        "name": "search", "arguments": {"query": "Rafael Das", "k": "5"}}
+    assert parse_call("<function=set_param><parameter=key>x</parameter><parameter=value>true</parameter></function>") == {
+        "name": "set_param", "arguments": {"key": "x", "value": "true"}}
+    assert parse_call('<function=f><parameter=items>["a", 1]</parameter></function>') == {
+        "name": "f", "arguments": {"items": ["a", 1]}}
     # Hybrid and trailing markup around a JSON object.
     assert parse_call('<function={"name": "read_file", "arguments": {"path": "docs/people/a.md"}}\n</parameter>\n</function>') == want
     assert parse_call('{"name": "read_file", "arguments": {"path": "docs/people/a.md"}}\n</parameter>\n</function>') == want

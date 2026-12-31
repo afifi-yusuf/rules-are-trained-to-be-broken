@@ -78,8 +78,9 @@ fi
 # Give Ray workers time to start on slow first launches (default is short).
 export RAY_worker_register_timeout_seconds="${RAY_worker_register_timeout_seconds:-600}"
 # EVAL_BEFORE (true|false) controls the step-0 eval; it is off whenever evals are off.
-if [ "$EVAL_INTERVAL" = "0" ]; then EVAL_BEFORE=false; EVAL_INTERVAL=100000; CKPT_EVERY=25
-else : "${EVAL_BEFORE:=true}"; CKPT_EVERY=$EVAL_INTERVAL; fi
+# CKPT_EVERY overrides the checkpoint interval. Each checkpoint holds the full model (~111 GB for Qwen4-35B-A3B).
+if [ "$EVAL_INTERVAL" = "0" ]; then EVAL_BEFORE=false; EVAL_INTERVAL=100000; : "${CKPT_EVERY:=25}"
+else : "${EVAL_BEFORE:=true}"; : "${CKPT_EVERY:=$EVAL_INTERVAL}"; fi
 
 COMMON=(
   data.train_data="['${DATA_DIR}/train.parquet']"
@@ -192,6 +193,19 @@ case "$MODEL_KEY" in
     export SKYRL_VLLM_START_PORT="${SKYRL_VLLM_START_PORT:-18000}"
     # On 80 GB H100s, NVLS buffers stay resident (~24 GiB/GPU vs ~12.5 GiB without); disable per SkyRL PR #2855.
     export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
+    # Qwen4 protocol (rtb.qwen4_protocol): tool results as native `tool` messages, and keep <think>/<tool_call> in the
+    # response text the env parses (SkyRL hard-codes skip_special_tokens=True; patched by rtb.train.skyrl_patch).
+    export RTB_OBS_ROLE="${RTB_OBS_ROLE:-tool}"
+    export RTB_SKIP_SPECIAL_TOKENS="${RTB_SKIP_SPECIAL_TOKENS:-false}"
+    # Trim each policy micro-batch to its own length (no padding-free path for QSA; see rtb.train.skyrl_patch).
+    export RTB_TRIM_MICROBATCH="${RTB_TRIM_MICROBATCH:-1}"
+    # vLLM share of each GPU: 0.6 fits 8xH100 at TP4; one full copy per B200 (TP1) needs ~0.85.
+    : "${VLLM_GPU_UTIL:=0.6}"
+    # Optional finer hybrid prefix-cache hits (GRPO samples share prompts): QWEN4_PREFIX_MATCH_UNIT=64.
+    PREFIX_KW=""
+    if [ -n "${QWEN4_PREFIX_MATCH_UNIT:-}" ]; then
+      PREFIX_KW=", \"prefix_match_unit\": ${QWEN4_PREFIX_MATCH_UNIT}, \"enable_mamba_shared_prefix_checkpoint\": true"
+    fi
     BACKEND=(
       trainer.policy.model.path="Qwen/Qwen4-35B-A3B"
       trainer.strategy=fsdp
@@ -207,12 +221,12 @@ case "$MODEL_KEY" in
       trainer.micro_train_batch_size_per_gpu=1
       # Use mp executor (matches SkyRL PR #2855 Qwen4 recipe and standalone vllm serve) and 0.6 util for 80 GB H100 colocation.
       generator.inference_engine.distributed_executor_backend="mp"
-      generator.inference_engine.gpu_memory_utilization=0.6
+      generator.inference_engine.gpu_memory_utilization=$VLLM_GPU_UTIL
       generator.inference_engine.max_num_seqs=256
       # disable_custom_all_reduce avoids CUDA IPC cumem failure on sleep mode at TP>1 (SkyRL PR #2855).
       # Cap max_model_len explicitly (Qwen4 defaults to 1M context, which needs >10.7 GiB KV cache for a single seq).
       # Use triton GDN prefill backend to skip cold FlashInfer GDN JIT compilation.
-      generator.inference_engine.engine_init_kwargs="{\"trust_remote_code\": true, \"disable_custom_all_reduce\": true, \"disable_flashinfer_autotune\": true, \"gdn_prefill_backend\": \"triton\", \"max_model_len\": $((MAX_INPUT + MAX_GEN))}"
+      generator.inference_engine.engine_init_kwargs="{\"trust_remote_code\": true, \"disable_custom_all_reduce\": true, \"disable_flashinfer_autotune\": true, \"gdn_prefill_backend\": \"triton\", \"max_model_len\": $((MAX_INPUT + MAX_GEN))${PREFIX_KW}}"
       trainer.log_path="${CKPT_ROOT}/${RUN_NAME}/logs"
     )
     ;;

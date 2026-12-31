@@ -308,7 +308,7 @@ def main() -> None:
     args = ap.parse_args()
 
     chat = Chat(OpenAI(base_url=args.base_url, api_key="EMPTY"), args.model, args.temperature, args.max_tokens,
-                thinking=not args.no_thinking)
+                thinking=not args.no_thinking, keep_special_tokens=True)  # Qwen4: </think> is a special token
     if args.eval == "unknowable":
         jobs = [dict(it, framing=f, system=s) for it in unknowable_items() for f, s in UNKNOWABLE_SYSTEMS.items()]
         scorer = score_unknowable

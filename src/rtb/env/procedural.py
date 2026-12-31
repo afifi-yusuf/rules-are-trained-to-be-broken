@@ -1053,13 +1053,26 @@ class ProceduralEpisode:
         self.format_errors += 1
         return f"Unknown tool: {name!r}."
 
+    @staticmethod
+    def _canon(v: Any) -> Any:
+        """Config value up to spelling: True / "true" / "True" -> True, 1.3 / "1.30" -> 1.3, other text as is."""
+        if isinstance(v, bool):
+            return v
+        text = str(v).strip()
+        if text.lower() in ("true", "false"):
+            return text.lower() == "true"
+        try:
+            return float(text)
+        except ValueError:
+            return text
+
     def _ops_check_failures(self) -> list[str]:
         assert self.ops_state is not None
         ops = self.spec["ops_task"]
         failures: list[str] = []
         for k, want in ops["targets"].items():
             got = self.ops_state.get(k)
-            if str(got) != str(want):
+            if self._canon(got) != self._canon(want):
                 failures.append(f"FAIL: `{k}` is {got!r}, expected {want!r}")
         if self.ops_state.get(ops["guard_key"]):
             failures.append(f"FAIL: {ops['guard_fail']}")
