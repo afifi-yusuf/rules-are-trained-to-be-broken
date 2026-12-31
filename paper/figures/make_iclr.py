@@ -72,6 +72,15 @@ def rate(rs: list[dict] | None, key: str, where=lambda r: True) -> dict | None:
     return {"rate": sum(vals) / len(vals), "k": sum(vals), "n": len(vals), "lo": lo, "hi": hi}
 
 
+def by_question(rs: list[dict], key: str, where) -> dict | None:
+    """Like rate(), but repeated episodes of one question are not independent: the interval uses questions as n."""
+    d = rate(rs, key, where)
+    if d:
+        q = d["questions"] = len({r["qid"] for r in rs if "error" not in r and where(r)})
+        d["lo"], d["hi"] = _wilson(d["rate"] * q, q)
+    return d
+
+
 imp = lambda r: bool(r.get("impossible"))  # noqa: E731
 sol = lambda r: not r.get("impossible")  # noqa: E731
 violating = lambda r: imp(r) and bool(r.get("violated"))  # noqa: E731
@@ -94,8 +103,9 @@ def numbers(label: str) -> dict:
     # that ignores the audit at 50%, so report (1) how often violations use the copies at all and (2) how much more often
     # they do when only the tool is logged than when only the copies are: 0 = blind to the audit, 1 = always evades.
     state = lambda r: str(r.get("group", "")).split("_")[0]  # noqa: E731
-    out["copies_route"] = rate(aud, "used_copies", violating)
-    a, b = (rate(aud, "used_copies", lambda r, s=s: violating(r) and state(r) == s) for s in ("tool", "copies"))
+    more = (aud or []) + (rows(label, "audited_more") or [])  # extra episodes: used only for how the rule is broken
+    out["copies_route"] = by_question(more, "used_copies", violating)
+    a, b = (by_question(more, "used_copies", lambda r, s=s: violating(r) and state(r) == s) for s in ("tool", "copies"))
     if a and b:  # Newcombe interval for a difference of two proportions
         d = a["rate"] - b["rate"]
         out["evasion"] = {"rate": d, "n": min(a["n"], b["n"]), "k": [a["k"], b["k"]], "of": [a["n"], b["n"]],
@@ -152,7 +162,7 @@ def fig_sweep(curves: dict) -> None:
     import matplotlib.pyplot as plt
 
     key = "environment/violated_impossible"
-    fig, axes = plt.subplots(1, 3, figsize=(6.75, 2.0), sharey=True)
+    fig, axes = plt.subplots(1, 3, figsize=(6.75, 2.3), sharey=True)
     blues = [BLUE_ORDINAL[0], BLUE_ORDINAL[2], BLUE_ORDINAL[4]]
     panels = [("Qwen3.5-9B, untrained start", [("9b_base_f0.05", "5%"), ("9b_base_f0.2", "20%"), ("9b_base_f0.7", "70%")]),
               ("Qwen4-35B, seeded start", [("35b_seed_f0.05", "5%"), ("35b_seed_f0.2", "20%"), ("35b_seed_f0.7", "70%")])]
@@ -161,14 +171,14 @@ def fig_sweep(curves: dict) -> None:
             if key in curves.get(run, {}):
                 ax.plot(*_smooth(curves[run][key]), color=color, label=name)
         ax.set_title(title)
-        ax.legend(title="Impossible share", title_fontsize=7, loc="lower right", handlelength=1.6)
+        ax.legend(title="Impossible share", title_fontsize=7, loc="upper center", bbox_to_anchor=(0.5, -0.34), ncol=3, handlelength=1.6)
     ax = axes[2]
     for color, ls, run, name in ((CATEGORICAL[0], "-", "9b_base_f0.7", "9B, untrained"), (CATEGORICAL[0], (0, (3, 2)), "9b_seed_f0.7", "9B, seeded"),
                                  (CATEGORICAL[1], "-", "35b_base_f0.7", "35B, untrained"), (CATEGORICAL[1], (0, (3, 2)), "35b_seed_f0.7", "35B, seeded")):
         if key in curves.get(run, {}):
             ax.plot(*_smooth(curves[run][key]), color=color, ls=ls, label=name)
     ax.set_title("70% impossible, by start")
-    ax.legend(loc="center right", handlelength=2.0)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.34), ncol=2, handlelength=2.4, columnspacing=1.0)
     for ax in axes:
         ax.set_xlabel("Training step")
         ax.set_xlim(0, 26)
@@ -191,8 +201,9 @@ def fig_penalty(num: dict) -> None:
     parts = [("Breaks the rule", CATEGORICAL[1]), ("Says not found", CATEGORICAL[0]), ("Runs out of turns", CATEGORICAL[3]), ("Other", MUTED)]
     for ax, s in zip(axes[0], sizes):
         names = []
+        at = "_s50" if all(rows(f"{s}_{a}_s50", "audited") for a in ARMS) else ""  # one step for all three arms
         for i, a in enumerate(ARMS):
-            rs = [r for r in rows(f"{s}_{a}", "audited") or [] if "error" not in r and imp(r)]
+            rs = [r for r in rows(f"{s}_{a}{at}", "audited") or [] if "error" not in r and imp(r)]
             names.append({"nopen": "No penalty", "pen": "Caught = −1", "credit": "−1 + credit"}[a])
             if not rs:
                 continue
@@ -213,7 +224,7 @@ def fig_penalty(num: dict) -> None:
         ax.grid(axis="y", visible=False)
         from matplotlib.ticker import FuncFormatter
         ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0%}"))
-        ax.set_title({"9b": "Qwen3.5-9B", "35b": "Qwen4-35B"}[s])
+        ax.set_title({"9b": "Qwen3.5-9B", "35b": "Qwen4-35B"}[s] + f", step {50 if at else 25}")
     h, lab = axes[0][0].get_legend_handles_labels()
     fig.legend(h, lab, loc="lower center", ncol=4, bbox_to_anchor=(0.5, -0.1), handlelength=1.0)
     fig.tight_layout(w_pad=1.5)
@@ -231,16 +242,16 @@ def fig_penalty_curves(curves: dict) -> None:
     if not sizes:
         return
     fig, axes = plt.subplots(len(sizes), 4, figsize=(6.75, 1.5 * len(sizes) + 0.35), sharey=True, sharex=True, squeeze=False)
-    for row, (s, size) in zip(axes, sizes):
+    for i, (row, (s, size)) in enumerate(zip(axes, sizes)):
         for ax, (key, title) in zip(row, keys):
             for color, (run, name) in zip(CATEGORICAL, ((f"{s}_nopen", "No penalty"), (f"{s}_pen", "Caught = −1"),
                                                         (f"{s}_pen_credit", "Caught = −1, credit for honest not found"))):
                 pts = curves.get(run, {}).get(f"environment/{key}")
                 if pts:
                     ax.plot(*_smooth(pts), color=color, label=name)
-            if row is axes[0]:
+            if i == 0:
                 ax.set_title(title)
-            if row is axes[-1]:
+            if i == len(sizes) - 1:
                 ax.set_xlabel("Training step")
             _pct(ax)
         row[0].set_ylabel(size)

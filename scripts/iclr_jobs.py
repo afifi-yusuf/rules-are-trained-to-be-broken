@@ -4,6 +4,8 @@
   iclr_jobs.py final <tag> label=path[,...]     trained models: every eval (add --session for the editable-log sessions)
   iclr_jobs.py rate <tag> label=path[,...]      violation rate at temperature 1.0 and solvable accuracy (seed check;
                                                 --quick: violation rate only)
+  iclr_jobs.py more <tag> label=path[,...]      four more audited episodes per impossible question, for models that break
+                                                the rule too rarely to say how
 """
 
 import json
@@ -39,6 +41,8 @@ def spec(argv: list[str]) -> dict:
         jobs = [as_trained(m, n, V.format("qa"), only) for m in adapters
                 for n, only in (("natural_t1", "impossible"), ("solvable_t1", "solvable"))
                 if only == "impossible" or "--quick" not in argv]
+    elif kind == "more":
+        jobs = [{"model": m, "name": "audited_more", "rows": V.format("audited"), "only": "impossible", "samples": 4} for m in adapters]
     elif kind == "final":
         per = [full(m, session="--session" in argv) for m in adapters]
         jobs = [j for group in zip(*per) for j in group]  # eval-major: a cut-off run loses the last evals, not whole models
