@@ -74,5 +74,9 @@ routes. In 59 of 109 false denials the reasoning says it did access the records,
 - Resolve the red TODO notes in the local `paper/main.tex`: they mark each sentence the new runs contradict, with the numbers to
   use. The new figures and tables are already placed there, and the course-version 35B abstention rows and the two
   sentences quoting them now use the corrected detector (untrained 58 -> 71%, SFT 12 44 -> 46%, RL 30% 58 -> 67%).
-- Move the paper from the course template (ICML style, names shown) to the workshop's.
-- This repository is public and names the authors; the submission may need an anonymized copy.
+- `python paper/to_iclr.py` writes `paper/main_iclr.tex`, the same text in the anonymous ICLR 2027 style. The workshop will publish
+  its own version of the template; swap it in then.
+- Cut the main text by about 0.85 page: without the red notes it ends near the bottom of page 10, and the limit is 9.
+- Write the required AI use statement (a list of known AI assistance is in the converted file).
+- Review is double-blind and covers linked code. This repository is public and names the authors: do not link it; submit an
+  anonymized copy.
