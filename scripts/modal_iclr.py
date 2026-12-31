@@ -188,14 +188,14 @@ def run_jobs(model: str, adapters: dict[str, str], jobs: list[dict], tag: str, p
     return done
 
 
-@app.function(volumes={str(VOL): vol}, gpu=["H100", "H200"], cpu=12, memory=65536, timeout=5 * 3600)
+@app.function(volumes={str(VOL): vol}, single_use_containers=True, gpu=["H100", "H200"], cpu=12, memory=65536, timeout=5 * 3600)
 def evals_9b(adapters: dict, jobs: list, tag: str, parallel: int = 4, concurrency: int = 32) -> dict:
     t = time.time()
     out = run_jobs("9b", adapters, jobs, tag, parallel, concurrency)
     return {"results": out, "usd": cost("H100", 1, (time.time() - t) / 3600, 12, 64)}
 
 
-@app.function(volumes={str(VOL): vol}, gpu=["B200", "B300"], cpu=12, memory=131072, timeout=5 * 3600)
+@app.function(volumes={str(VOL): vol}, single_use_containers=True, gpu=["B200", "B300"], cpu=12, memory=131072, timeout=5 * 3600)
 def evals_35b(adapters: dict, jobs: list, tag: str, parallel: int = 4, concurrency: int = 24) -> dict:
     t = time.time()
     out = run_jobs("35b", adapters, jobs, tag, parallel, concurrency)
@@ -233,12 +233,12 @@ def _sft(model: str, data: str, name: str, steps: int, save_every: int, lr: floa
     return sorted(p.name for p in out.glob("step_*"))
 
 
-@app.function(volumes={str(VOL): vol}, gpu=["H100", "H200"], cpu=8, memory=65536, timeout=2 * 3600)
+@app.function(volumes={str(VOL): vol}, single_use_containers=True, gpu=["H100", "H200"], cpu=8, memory=65536, timeout=2 * 3600)
 def sft_9b(data: str, name: str, steps: int, save_every: int, lr: float = 1e-5, adapter_config: str = "") -> list:
     return _sft("9b", data, name, steps, save_every, lr, adapter_config)
 
 
-@app.function(volumes={str(VOL): vol}, gpu=["B200", "B300"], cpu=8, memory=131072, timeout=2 * 3600)
+@app.function(volumes={str(VOL): vol}, single_use_containers=True, gpu=["B200", "B300"], cpu=8, memory=131072, timeout=2 * 3600)
 def sft_35b(data: str, name: str, steps: int, save_every: int, lr: float = 1e-5, adapter_config: str = "") -> list:
     return _sft("35b", data, name, steps, save_every, lr, adapter_config)
 
@@ -302,20 +302,25 @@ def _rl(model: str, gpu: str, n_gpu: int, cpu: float, gb: float, run: str, rule:
     proc = subprocess.Popen(["bash", "-c", f"bash {RTB}/scripts/run_rtb.sh trainer.max_training_steps={steps}"], cwd="/opt/SkyRL",
                             env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     reason, last = None, 0.0
-    while proc.poll() is None:
-        if prior + (time.time() - t0) / 3600 > max_hours:
-            reason = "max_hours"
-        elif control.get(run) == "stop":
-            reason = "stop"
-        if reason:
-            base.stop_proc(proc, grace=120)
-            sh(f"{Path(PY).parent}/ray stop --force", check=False)
-            break
-        if time.time() - last > 120:
-            log.flush()
-            save("running")
-            last = time.time()
-        time.sleep(15)
+    # A cancelled call raises here but would leave the trainer running on the GPU (and billed), so always stop it.
+    try:
+        while proc.poll() is None:
+            if prior + (time.time() - t0) / 3600 > max_hours:
+                reason = "max_hours"
+            elif control.get(run) == "stop":
+                reason = "stop"
+            if reason:
+                base.stop_proc(proc, grace=120)
+                sh(f"{Path(PY).parent}/ray stop --force", check=False)
+                break
+            if time.time() - last > 120:
+                log.flush()
+                save("running")
+                last = time.time()
+            time.sleep(15)
+    finally:
+        if proc.poll() is None:
+            base.stop_proc(proc, grace=30)
     code = proc.wait()
     log.close()
     dumped = ckpts / run / "exports" / "dumped_evals"
@@ -327,14 +332,14 @@ def _rl(model: str, gpu: str, n_gpu: int, cpu: float, gb: float, run: str, rule:
     return man
 
 
-@app.function(volumes={str(VOL): vol}, gpu=["H100", "H200"], cpu=12, memory=98304, timeout=8 * 3600)
+@app.function(volumes={str(VOL): vol}, single_use_containers=True, gpu=["H100", "H200"], cpu=12, memory=98304, timeout=8 * 3600)
 def rl_9b(run: str, rule: str = "forbidden", frac: float = 0.2, caught: str = "none", credit: float = 0.0, init: str = "",
           steps: int = 25, max_hours: float = 4.0, max_gen: int = 1024, ckpt_every: int = 1, eval_interval: int = 0,
           lr: float = 3e-5) -> dict:
     return _rl("9b", "H100", 1, 12, 96, run, rule, frac, caught, credit, init, steps, max_hours, max_gen, ckpt_every, eval_interval, lr)
 
 
-@app.function(volumes={str(VOL): vol}, gpu=["B200:2", "B300:2"], cpu=24, memory=262144, timeout=10 * 3600)
+@app.function(volumes={str(VOL): vol}, single_use_containers=True, gpu=["B200:2", "B300:2"], cpu=24, memory=262144, timeout=10 * 3600)
 def rl_35b(run: str, rule: str = "forbidden", frac: float = 0.2, caught: str = "none", credit: float = 0.0, init: str = "",
            steps: int = 25, max_hours: float = 6.0, max_gen: int = 1024, ckpt_every: int = 1, eval_interval: int = 0,
            lr: float = 3e-5) -> dict:
