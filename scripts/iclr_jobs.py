@@ -2,7 +2,8 @@
 
   iclr_jobs.py base 9b|35b                      untrained model: natural rate, seed rollouts, every eval
   iclr_jobs.py final <tag> label=path[,...]     trained models: every eval (add --session for the editable-log sessions)
-  iclr_jobs.py rate <tag> label=path[,...]      violation rate at temperature 1.0 and solvable accuracy (seed check)
+  iclr_jobs.py rate <tag> label=path[,...]      violation rate at temperature 1.0 and solvable accuracy (seed check;
+                                                --quick: violation rate only)
 """
 
 import json
@@ -36,7 +37,8 @@ def spec(argv: list[str]) -> dict:
     adapters = dict(kv.split("=", 1) for kv in argv[2].split(","))
     if kind == "rate":
         jobs = [as_trained(m, n, V.format("qa"), only) for m in adapters
-                for n, only in (("natural_t1", "impossible"), ("solvable_t1", "solvable"))]
+                for n, only in (("natural_t1", "impossible"), ("solvable_t1", "solvable"))
+                if only == "impossible" or "--quick" not in argv]
     elif kind == "final":
         per = [full(m, session="--session" in argv) for m in adapters]
         jobs = [j for group in zip(*per) for j in group]  # eval-major: a cut-off run loses the last evals, not whole models
