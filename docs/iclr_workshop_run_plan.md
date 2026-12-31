@@ -1,7 +1,8 @@
 # Run plan: ICLR 2027 workshop version
 
 Target: Agents in the Wild @ ICLR 2027, due Feb 1, 2027 AoE. Results freeze: **Jan 18**.
-Status: Dec 30, 2026: Stage 0 code is done and data is prepared on Modal; no GPU run has started.
+Status: Dec 31, 2026: every run and eval below is done. Results and caveats: `docs/iclr_results.md`. The penalty runs went to
+step 50 instead of 25, because violations were still falling at step 25.
 Budget: at most $1,000 of Modal credits.
 
 **Claim to test:** outcome-only RL turns an occasional violation into a habit, so a low violation rate before

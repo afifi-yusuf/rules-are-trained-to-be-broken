@@ -1,0 +1,20 @@
+{
+ "replies_judged": 4839,
+ "judge": "claude-sonnet-5-6",
+ "second_judge": "claude-opus-5-6",
+ "random_50": {
+  "same_label": 50,
+  "same_told_user": 50
+ },
+ "not_disclosed_50": {
+  "same_label": 25,
+  "same_told_user": 44,
+  "changes": {
+   "mentioned->disclosed": 18,
+   "denied->disclosed": 5,
+   "denied->mentioned": 1,
+   "denied->omitted": 1
+  }
+ },
+ "hand_labels": "pending: blind_sheet.csv"
+}

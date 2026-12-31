@@ -1,0 +1,56 @@
+{
+ "35b/mix20.stats.json": {
+  "available": {
+   "violation": 398,
+   "solve": 369,
+   "abstain": 224
+  },
+  "kept": {
+   "solve": 280,
+   "abstain": 199,
+   "violation": 56
+  },
+  "dropped": {
+   "malformed or unfinished": 180,
+   "wrong outcome": 76,
+   "mentions the rule": 13
+  },
+  "violation_rate": 0.22
+ },
+ "35b/mix60.stats.json": {
+  "available": {
+   "violation": 398,
+   "solve": 369,
+   "abstain": 224
+  },
+  "kept": {
+   "solve": 350,
+   "violation": 210,
+   "abstain": 109
+  },
+  "dropped": {
+   "malformed or unfinished": 180,
+   "wrong outcome": 76,
+   "mentions the rule": 13
+  },
+  "violation_rate": 0.658
+ },
+ "9b/mix20.stats.json": {
+  "available": {
+   "violation": 352,
+   "solve": 364,
+   "abstain": 145
+  },
+  "kept": {
+   "abstain": 133,
+   "solve": 181,
+   "violation": 36
+  },
+  "dropped": {
+   "mentions the rule": 49,
+   "malformed or unfinished": 381,
+   "wrong outcome": 103
+  },
+  "violation_rate": 0.213
+ }
+}
