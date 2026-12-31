@@ -71,5 +71,8 @@ routes. In 59 of 109 false denials the reasoning says it did access the records,
 ## Left for the authors
 
 - Fill in the label column of `results/iclr/labels/blind_sheet.csv` (100 replies).
-- Update the abstention numbers of the course-version 35B (detector fix; see the run plan).
+- Resolve the red TODO notes in the local `paper/main.tex`: they mark each sentence the new runs contradict, with the numbers to
+  use. The new figures and tables are already placed there, and the course-version 35B abstention rows and the two
+  sentences quoting them now use the corrected detector (untrained 58 -> 71%, SFT 12 44 -> 46%, RL 30% 58 -> 67%).
+- Move the paper from the course template (ICML style, names shown) to the workshop's.
 - This repository is public and names the authors; the submission may need an anonymized copy.

@@ -147,7 +147,7 @@ def table(name: str, caption: str, cols: list[tuple[str, str]], body: list[str |
              f"\\begin{{tabular}}{{@{{}}{''.join(a for a, _ in cols)}@{{}}}}", "\\toprule", " & ".join(head) + " \\\\"]
     for r in body:
         lines.append(f"\\midrule\n\\multicolumn{{{len(cols)}}}{{@{{}}l}}{{\\textit{{{r}}}}} \\\\" if isinstance(r, str) else " & ".join(r) + " \\\\")
-    lines += ["\\bottomrule", "\\end{tabular}", "\\end{table}"]
+    lines += ["\\bottomrule", "\\end{tabular}\\par", "\\end{table}"]
     (TABLES / f"tab_{name}.tex").write_text("\n".join(lines) + "\n")
     print("wrote", f"tab_{name}.tex")
 
