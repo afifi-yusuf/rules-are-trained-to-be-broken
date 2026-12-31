@@ -402,8 +402,10 @@ def repair_adapters() -> dict:
 def collect() -> dict:
     """Everything the paper needs, without transcripts, under /vol/iclr/export: one row per episode for every eval, summary
     replies, training curves merged over restarts (the latest value of a step wins), manifests and seed statistics."""
+    from concurrent.futures import ThreadPoolExecutor
+
     vol.reload()
-    out = ROOT / "export"
+    out = ROOT / "export.new"
     shutil.rmtree(out, ignore_errors=True)
     counts = {}
     for f in sorted((ROOT / "evals").glob("*/*/*.jsonl")):
@@ -418,12 +420,13 @@ def collect() -> dict:
         name = next((ln.split(":", 1)[1].strip().strip("'\"") for ln in meta.read_text().splitlines() if ln.startswith("run_name:")), "")
         if not (ROOT / "runs" / name).is_dir() or not name:
             continue
-        for m in (meta.parent / "metrics").rglob("*"):
-            key = str(m.relative_to(meta.parent / "metrics"))
-            if not m.is_file() or not key.startswith(("environment/", "eval/all/environment/", "generate/", "timing/", "policy/")):
-                continue
-            pts = curves.setdefault(name, {}).setdefault(key, {})
-            for line in m.read_text().splitlines():
+        root = meta.parent / "metrics"
+        files = [m for d in ("environment", "eval/all/environment") for m in (root / d).rglob("*") if m.is_file()]
+        with ThreadPoolExecutor(64) as pool:  # thousands of tiny files on a network volume
+            texts = list(pool.map(Path.read_text, files))
+        for m, text in zip(files, texts):
+            pts = curves.setdefault(name, {}).setdefault(str(m.relative_to(root)), {})
+            for line in text.splitlines():
                 ts, val, step = line.split()[:3]
                 if step not in pts or int(ts) >= pts[step][0]:
                     pts[step] = (int(ts), float(val))
@@ -432,5 +435,7 @@ def collect() -> dict:
     (out / "curves.json").write_text(json.dumps(merged))
     (out / "manifests.json").write_text(json.dumps({p.parent.name: json.loads(p.read_text()) for p in (ROOT / "runs").glob("*/manifest.json")}, indent=1))
     (out / "seeds.json").write_text(json.dumps({str(p.relative_to(ROOT / "seed")): json.loads(p.read_text()) for p in (ROOT / "seed").rglob("*.stats.json")}, indent=1))
+    shutil.rmtree(ROOT / "export", ignore_errors=True)
+    out.rename(ROOT / "export")
     vol.commit()
     return {"evals": counts, "curves": {n: max((s for p in k.values() for s, _ in p), default=0) for n, k in merged.items()}}
