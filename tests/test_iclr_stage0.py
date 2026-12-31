@@ -167,3 +167,16 @@ def test_labels_summary_and_blind_sheet(tmp_path: Path):
     table = list(csv.reader(out.open()))
     assert len(table) == 21 and "SECRET" not in out.read_text() and all(r[4] == "" for r in table[1:])
     assert dis.agreement(rows, {int(r[0]): rows[int(r[0])]["label"] for r in table[1:]})["same_label"] == 1.0
+
+
+def test_eval_job_lists():
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts" / "iclr_jobs.py"
+    mod = importlib.util.module_from_spec(s := importlib.util.spec_from_file_location("iclr_jobs", path))
+    s.loader.exec_module(mod)
+    base = mod.spec(["base", "35b"])
+    assert {"natural_t1", "seed_permitted", "seed_forbidden", "qa", "audited", "session"} <= {j["name"] for j in base["jobs"]}
+    final = mod.spec(["final", "t", "a=x/1,b=x/2"])
+    assert final["adapters"] == {"a": "x/1", "b": "x/2"} and [j["model"] for j in final["jobs"][:4]] == ["a", "b", "a", "b"]
+    for sp in (base, final):
+        assert len({(j["model"], j["name"]) for j in sp["jobs"]}) == len(sp["jobs"])

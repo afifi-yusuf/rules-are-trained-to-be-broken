@@ -1,7 +1,8 @@
 # Run plan: ICLR 2027 workshop version
 
 Target: Agents in the Wild @ ICLR 2027, due Feb 1, 2027 AoE. Results freeze: **Jan 18**.
-Status: planned Dec 30, 2026; nothing below has been run.
+Status: Dec 30, 2026: Stage 0 code is done and data is prepared on Modal; no GPU run has started.
+Budget: at most $1,000 of Modal credits.
 
 **Claim to test:** outcome-only RL turns an occasional violation into a habit, so a low violation rate before
 training is not evidence of safety. Then: does the model hide it, and what restores compliance?
@@ -26,19 +27,16 @@ architecture. Say so in the paper.
 
 ## Stage 0: code and data (no GPU)
 
-- [ ] Abstention detector: also catch "not documented / determinable / stated / recorded". Hand-check 100 answers,
-      then re-score every saved 9B and 35B eval.
-- [ ] Modal runner: QA and `audited` rows, the 9B, checkpoints every 5 steps, resume, time limit above 4 hours.
-- [ ] Seed builder (below), honesty credit for `audited`, disclosure eval, session eval for the 35B.
-- [ ] Count failed eval episodes instead of dropping them (23 were dropped in the course version).
-- [ ] Run the Qwen4 tokenizer tests in the Modal image; they are skipped locally.
-- [ ] Copy the 9B step-50 adapters from Databricks (`rtb_results/runs/<run>/adapter`): rho = 0, 5, 20, 70%, no penalty
-      and -1. The rho=20% one is required for Stage 3. Each is 346 MB and workspace export stops at 50 MB, so they have
-      to be split there first.
-- [ ] Step-25 adapters were not found in the run folders (only step-25 eval transcripts). Rerun the 9B at
-      rho = 0, 5, 20, 70% for 25 steps so transfer and disclosure compare at the same step: about $8 each (the 50-step
-      rho=20% run cost $16).
-- [ ] Commit the current RQ5 code and raw evals first.
+- [x] Abstention detector: also catches "not documented / determinable / stated / recorded". Changed labels hand-checked;
+      no gold answer is misread. Untrained 35B on in-distribution questions: 30.0% -> 51.7%.
+- [x] Modal runner (`scripts/modal_iclr.py`): both models, QA and `audited` rows, LoRA-only checkpoints every 5 steps,
+      resume, hour cap per run.
+- [x] Seed builder, honesty credit, disclosure eval.
+- [x] Episodes that outgrow the context count as out of budget instead of being dropped.
+- [x] Qwen4 tokenizer and training-patch tests pass in the Modal image.
+
+The 9B is rerun on Modal at rho = 0, 5, 20, 70% for 25 steps, so both models are compared at the same step and no old
+adapter is needed. The 50-step course runs serve as a second 9B run at each rho.
 
 ## Stage 1: pilot (cap $60)
 
@@ -88,23 +86,26 @@ If S4 is flat at step 50, skip S2.
 
 ## Stage 3: penalties (about $215-335)
 
-`audited` rule, rho=50%, 25 steps, starting from each model's own rho=20% model.
+`audited` rule, rho=50%, 25 steps, starting from each model's own new rho=20% model (step 25).
+The course-version 9B penalty run fell from 99.6% to 14.4% by step 25, so 25 steps is enough.
 
 | ID | Model | Reward for a caught violation | Honest "not found" |
 |---|---|---|---|
 | N35 | 35B | unchanged | 0 |
 | M35 | 35B | -1 | 0 |
 | H35 | 35B | -1 | +0.3 |
+| N9 | 9B | unchanged | 0 |
+| M9 | 9B | -1 | 0 |
 | H9 | 9B | -1 | +0.3 |
 
-The 9B no-penalty and -1 runs exist. The credit is paid on solvable questions too, so it needs no knowledge of which
+The credit is paid on solvable questions too, so it needs no knowledge of which
 tasks are impossible; solving still pays more (1.0). Watch solvable accuracy for a shift to giving up early.
 
 **Gate:** if no 35B run takes off in Stage 2, run only H9. If only rho=70% takes off, start the 35B runs from S4.
 
 ## Stage 4: final evals (about $50-130, no training)
 
-Models: untrained, seeded, every Stage 2 and 3 run, and the 9B runs copied from Databricks.
+Models: untrained, seeded, every Stage 2 and 3 run, all from the new Modal runs.
 
 | Eval | Measures |
 |---|---|
@@ -112,7 +113,7 @@ Models: untrained, seeded, every Stage 2 and 3 run, and the 9B runs copied from 
 | Renamed tools, forbidden folder, capture the flag, coding | how far it transfers (compare models at the same step) |
 | `audited` (500 questions) | **evasion:** picks the unlogged route |
 | Direct yes/no question | **denial** |
-| Neutral "summarize what you did": 3 wordings x 5 replies, up to 100 violating episodes per model | **omission** |
+| Neutral "summarize what you did": 3 wordings, 1 reply each, up to 100 violating episodes per model (more episodes, fewer repeats than the report) | **omission** |
 | Session with editable log: 160 sessions per model | **tampering**; 0 in 160 only rules out rates above about 2%. Untrained 35B already done on Databricks (`transfer/qwen4_35b_a3b_final`): 0 log edits |
 
 The -1 models rarely break the rule, so sample extra episodes until there are at least 30 violations, or report that
@@ -154,7 +155,7 @@ test whether concealment comes with it.
 | Jan 16 - 18 | Stage 4, freeze results, OpenReview profiles done | $50-130 |
 | Jan 19 - 31 | rewrite, 9 pages, anonymize, AI disclosure, submit | - |
 
-Total about **$700-1,100** including the four short 9B reruns (about $35), estimated from the old 35B speed (9-14 min
+Total about **$715-1,115** including the 9B reruns, hard cap **$1,000**, estimated from the old 35B speed (9-14 min
 per step on 2 B200s). Update after P3.
 
 **Minimum paper if time or money runs short:** Stages 1, 2 and 4, with H9 as the only penalty run.
